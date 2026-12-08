@@ -26,9 +26,17 @@ async function main() {
     logger.info('Starting mock-oauth2 server...')
 
     const server = new OAuth2Server()
-    const host = '127.0.0.1'
+    const host = process.env.MOCK_OAUTH_HOST || '127.0.0.1'
     const port = 8889
     const protocol = 'http'
+    const issuer =
+        process.env.MOCK_OAUTH_ISSUER || `${protocol}://${host}:${port}`
+
+    // Container bind addresses must not leak into browser-facing discovery URLs.
+    // Leave the library's existing discovery default unchanged for host usage.
+    if (process.env.MOCK_OAUTH_ISSUER) {
+        server.issuer.url = issuer
+    }
 
     await server.issuer.keys.generate('RS256')
     await server.start(port, host)
@@ -138,7 +146,7 @@ async function main() {
         const clientId = credentials ? credentials.name : req.body.client_id
         const scope = 'openid email daml_ledger_api offline_access'
 
-        token.payload.iss = `${protocol}://${host}:${port}`
+        token.payload.iss = issuer
         const aud = req.body.audience
         token.payload.sub = clientId // Mocked subject given the clientId
         token.payload.email =

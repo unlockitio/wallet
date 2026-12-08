@@ -124,6 +124,42 @@ Shared libraries used by the Wallet Gateway, SDKs, and signing providers:
 - pnpm (version specified in `package.json#packageManager`)
 - A running Canton participant node (or use the included local setup)
 
+### Run locally with Docker
+
+For the browser extension's **Local (OAuth IDP)** network, start the mock OAuth
+server and standalone Canton participant together (Docker with Compose required):
+
+```bash
+docker compose up
+```
+
+The first run builds the images and downloads the checksum-verified Canton release
+used by `start:canton` (mainnet configuration). Wait for both services to be healthy
+(`docker compose ps`, or use `docker compose up -d --wait`). Canton is healthy only
+once the JSON API is live and bootstrap has connected the synchronizer and created
+the local users and identity provider. Bootstrap can take several minutes on a
+fresh start. Ports `127.0.0.1:8889` (OAuth) and `127.0.0.1:5003` (Ledger
+JSON API) must be free; stop any existing local dev servers yourself first.
+No host Java, mise, or separate service terminals are needed for these services.
+
+Build the extension using the existing workspace setup:
+
+```bash
+pnpm install
+pnpm --filter @canton-network/wallet-gateway-extension build
+```
+
+Load `wallet-gateway/extension/.output/chrome-mv3` as an unpacked extension in
+Chrome's developer mode, then select **Local (OAuth IDP)** and **Connect**. The
+extension build still requires Node.js/pnpm and the workspace's generated/build
+artifacts; Compose does not generate Daml bindings or build the extension, remote
+Wallet Gateway, or example dApps.
+
+Stop this stack with `docker compose down` (no prune or volume deletion). Ledger
+state is in memory and resets when Canton restarts. These services use development
+keys and mock authentication: do not expose them beyond loopback or use them in
+production.
+
 ### Quick Start
 
 ```bash

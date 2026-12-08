@@ -1,0 +1,41 @@
+# Local development only: the mock identity provider is not production authentication.
+services:
+    oauth:
+        build:
+            context: .
+            dockerfile: docker/local/oauth.Dockerfile
+        environment:
+            MOCK_OAUTH_HOST: 0.0.0.0
+            MOCK_OAUTH_ISSUER: http://127.0.0.1:8889
+        ports:
+            - '127.0.0.1:8889:8889'
+        healthcheck:
+            test:
+                [
+                    'CMD',
+                    'node',
+                    '-e',
+                    "fetch('http://127.0.0.1:8889/.well-known/openid-configuration').then(r => { if (!r.ok) process.exit(1) }).catch(() => process.exit(1))",
+                ]
+            interval: 5s
+            timeout: 3s
+            retries: 12
+    canton:
+        build:
+            context: .
+            dockerfile: docker/local/canton.Dockerfile
+        depends_on:
+            oauth:
+                condition: service_healthy
+        ports:
+            - '127.0.0.1:5003:5003'
+        healthcheck:
+            test:
+                [
+                    'CMD-SHELL',
+                    'test -f /app/bootstrap-complete && curl --fail --silent http://127.0.0.1:5003/livez',
+                ]
+            interval: 10s
+            timeout: 5s
+            retries: 30
+            start_period: 60s

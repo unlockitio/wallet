@@ -1,0 +1,12 @@
+**/node_modules
+**/dist
+**/.output
+**/.wxt
+.git
+.canton
+.localnet
+.nx
+.temp
+**/.daml
+**/coverage
+**/*.log
