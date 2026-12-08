@@ -130,16 +130,18 @@ For the browser extension's **Local (OAuth IDP)** network, start the mock OAuth
 server and standalone Canton participant together (Docker with Compose required):
 
 ```bash
-docker compose up
+docker compose up --build --wait --wait-timeout 600
 ```
 
-The first run builds the images and downloads the checksum-verified Canton release
-used by `start:canton` (mainnet configuration). Wait for both services to be healthy
-(`docker compose ps`, or use `docker compose up -d --wait`). Canton is healthy only
-once the JSON API is live and bootstrap has connected the synchronizer and created
-the local users and identity provider. Bootstrap can take several minutes on a
-fresh start. Ports `127.0.0.1:8889` (OAuth) and `127.0.0.1:5003` (Ledger
-JSON API) must be free; stop any existing local dev servers yourself first.
+`--build` rebuilds images from current sources; without it Docker may reuse an image
+built before a change and Canton can stay unhealthy.
+The first run downloads the checksum-verified Canton release used by `start:canton`
+(mainnet configuration). The command waits for both services to be healthy. Canton
+is healthy only once the JSON API is live and bootstrap has connected the
+synchronizer and created the local users and identity provider. Bootstrap can take
+several minutes on a fresh start.
+Ports 8889 (OAuth) and 5003 (Ledger JSON API) must be free; stop any locally running
+mock OAuth server (e.g. `pnpm --filter @canton-network/mock-oauth2 dev`) first.
 No host Java, mise, or separate service terminals are needed for these services.
 
 Build the extension using the existing workspace setup:
@@ -156,7 +158,8 @@ artifacts; Compose does not generate Daml bindings or build the extension, remot
 Wallet Gateway, or example dApps.
 
 Stop this stack with `docker compose down` (no prune or volume deletion). Ledger
-state is in memory and resets when Canton restarts. These services use development
+state is in memory; restarting or recreating the Canton container resets it.
+These services use development
 keys and mock authentication: do not expose them beyond loopback or use them in
 production.
 
