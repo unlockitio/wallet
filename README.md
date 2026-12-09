@@ -163,6 +163,14 @@ These services use development
 keys and mock authentication: do not expose them beyond loopback or use them in
 production.
 
+### LLM provider settings (optional)
+
+Run `cp .env.example .env`. These settings are for the upcoming wallet chat
+assistant; no code reads them yet. The default is a free, keyless public
+third-party endpoint, so prompts leave your machine and you should not send
+secrets through it. See the comments in `.env.example`, and replace the values
+with your own OpenAI-compatible provider for real use.
+
 ### Quick Start
 
 ```bash
