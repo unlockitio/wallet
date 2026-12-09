@@ -99,6 +99,7 @@ export async function createExtensionWallet({
         partyId: allocatedParty.partyId,
         hint: partyHint,
         namespace,
+        userId: authContext.userId,
         signingProviderId: SigningProvider.WALLET_KERNEL,
         networkId,
         status: 'allocated',

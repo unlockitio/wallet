@@ -91,6 +91,65 @@ describe('app-header', () => {
         ).toBe(false)
     })
 
+    it('omits the Chat menu item when no chat href is set', async () => {
+        const el = await fixture(html`<app-header></app-header>`)
+
+        el.shadowRoot!.querySelector<HTMLButtonElement>(
+            '.page-trigger'
+        )!.click()
+        await elementUpdated(el)
+
+        expect(
+            el.shadowRoot!.querySelector('[data-testid="menu-chat"]')
+        ).toBeNull()
+    })
+
+    it('shows a Chat menu item when a chat href is set', async () => {
+        const el = await fixture(
+            html`<app-header .chatHref=${'/chat.html'}></app-header>`
+        )
+
+        el.shadowRoot!.querySelector<HTMLButtonElement>(
+            '.page-trigger'
+        )!.click()
+        await elementUpdated(el)
+
+        const chatButton = el.shadowRoot!.querySelector<HTMLButtonElement>(
+            '[data-testid="menu-chat"]'
+        )!
+        expect(chatButton).not.toBeNull()
+        expect(chatButton.textContent?.trim()).toBe('Chat')
+    })
+
+    /**
+     * The chat item carries the host-supplied href verbatim, because the
+     * shared route table deliberately does not know /chat.
+     *
+     * Only the wiring is asserted here. Activating the item performs a real
+     * top-level navigation, which tears down the Vitest browser iframe, so
+     * following the link is covered by the extension e2e test "reaches the
+     * chat page from the header menu", which starts on another page.
+     */
+    it('passes the chat href through to the menu item', async () => {
+        const el = await fixture(
+            html`<app-header .chatHref=${'/chat.html'}></app-header>`
+        )
+
+        el.shadowRoot!.querySelector<HTMLButtonElement>(
+            '.page-trigger'
+        )!.click()
+        await elementUpdated(el)
+
+        expect(
+            el.shadowRoot!.querySelector('[data-testid="menu-chat"]')
+        ).not.toBeNull()
+        // The header reads this property when navigating, so assert the exact
+        // value the component holds rather than a mapped route.
+        expect((el as unknown as { chatHref: string }).chatHref).toBe(
+            '/chat.html'
+        )
+    })
+
     it('shows the dApp API URL on hover via title', async () => {
         const dappApiUrl = 'http://localhost:3030/api/v0/dapp'
         const el = await fixture(

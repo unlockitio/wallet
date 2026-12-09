@@ -21,6 +21,14 @@ describe('isAllowedRoute', () => {
         expect(isAllowedRoute('/unknown')).toBe(false)
         expect(isAllowedRoute('')).toBe(false)
     })
+
+    // The chat page is extension-only. The remote web UI consumes this shared
+    // list and has no chat page, so /chat must not be routable from here.
+    it('rejects the extension-only chat route', () => {
+        expect(isAllowedRoute('/chat')).toBe(false)
+        expect(ALLOWED_ROUTES).not.toContain('/chat')
+        expect(getCurrentRoute('/chat')).toBeNull()
+    })
 })
 
 describe('getCurrentRoute', () => {

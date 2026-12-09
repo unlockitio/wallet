@@ -1,7 +1,7 @@
 // Copyright (c) 2025-2026 Digital Asset (Switzerland) GmbH and/or its affiliates. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-import { css, html } from 'lit'
+import { css, html, nothing } from 'lit'
 import { customElement, property, state } from 'lit/decorators.js'
 import { BaseElement } from '../internal/base-element'
 import { toRelPath } from '../routing'
@@ -26,6 +26,13 @@ export class AppHeader extends BaseElement {
     @property({ type: String }) networkName: string = 'No network connected'
     @property({ type: Boolean }) networkConnected = false
     @property({ type: String }) dappApiUrl: string = ''
+    /**
+     * Target for the Chat menu item. The item is only rendered when a host
+     * sets this, so surfaces without a chat page (the remote web UI) show no
+     * chat link. The host supplies the href because only it knows how its own
+     * routes map to pages.
+     */
+    @property({ type: String }) chatHref: string = ''
 
     @state() private menuOpen = false
     @state() private darkMode = localStorage.getItem('theme') === 'dark'
@@ -248,6 +255,15 @@ export class AppHeader extends BaseElement {
         window.location.href = toRelPath(route)
     }
 
+    /**
+     * Navigate to an href the host already resolved, bypassing the shared
+     * route mapping. Used for the Chat item, whose page is extension-only.
+     */
+    private navigateToHref(href: string) {
+        this.menuOpen = false
+        window.location.href = href
+    }
+
     private logout() {
         this.menuOpen = false
         this.dispatchEvent(new LogoutEvent())
@@ -301,6 +317,18 @@ export class AppHeader extends BaseElement {
                     </button>
 
                     <div class="dropdown ${this.menuOpen ? 'open' : ''}">
+                        ${
+                            this.chatHref
+                                ? html`<button
+                                      type="button"
+                                      class="menu-item"
+                                      data-testid="menu-chat"
+                                      @click=${() => this.navigateToHref(this.chatHref)}
+                                  >
+                                      <span>Chat</span>
+                                  </button>`
+                                : nothing
+                        }
                         <button
                             type="button"
                             class="menu-item"

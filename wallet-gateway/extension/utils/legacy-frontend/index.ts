@@ -164,6 +164,7 @@ export class UserApp extends LitElement {
                 .networkName=${networkName}
                 .networkConnected=${this.networkConnected}
                 .dappApiUrl=${this.dappApiUrl}
+                .chatHref=${toRelHref('/chat')}
                 @logout=${this.handleLogout}
                 @copy-dapp-api-url=${this.handleCopyDappApiUrl}
             >

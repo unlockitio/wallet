@@ -67,6 +67,7 @@ export class TransactionService {
         return this.executeWithExternal(
             userId,
             executeParams,
+            wallet,
             transaction,
             ledgerClient
         )
@@ -135,14 +136,66 @@ export class TransactionService {
         }
     }
 
+    /**
+     * Derives the signature used for execution from state the background owns,
+     * never from caller-supplied parameters: the closed `execute` contract
+     * accepts only `partyId` and `transactionId`.
+     */
+    private async resolveExecutionSignature(
+        userId: string,
+        wallet: Wallet,
+        transaction: Transaction
+    ): Promise<{ signature: string; signedBy: string }> {
+        if (transaction.externalTxId) {
+            throw new Error(
+                'Cannot execute an externally signed transaction: the extension cannot retrieve external signing results.'
+            )
+        }
+
+        if (wallet.signingProviderId !== SigningProvider.WALLET_KERNEL) {
+            throw new Error(
+                `Unsupported signing provider: ${wallet.signingProviderId}`
+            )
+        }
+
+        const driver = this.signingDriver.controller(userId)
+        const signingResult = await driver.signTransaction({
+            tx: transaction.preparedTransaction,
+            txHash: transaction.preparedTransactionHash,
+            keyIdentifier: { publicKey: wallet.publicKey },
+        })
+
+        if (isRpcError(signingResult)) {
+            throw new Error(
+                `Error from signing driver: ${signingResult.error_description}`
+            )
+        }
+
+        if (!signingResult.signature) {
+            throw new Error('Wallet kernel did not return a signature')
+        }
+
+        return {
+            signature: signingResult.signature,
+            signedBy: wallet.namespace,
+        }
+    }
+
     private async executeWithExternal(
         userId: string,
         executeParams: ExecuteParams,
+        wallet: Wallet,
         transaction: Transaction,
         ledgerClient: LedgerClient
     ): Promise<ExecuteResult> {
-        const { partyId, signature, signedBy } = executeParams
+        const { partyId } = executeParams
         const { commandId } = transaction
+
+        const { signature, signedBy } = await this.resolveExecutionSignature(
+            userId,
+            wallet,
+            transaction
+        )
 
         const result = await ledgerClient.postWithRetry(
             '/v2/interactive-submission/executeAndWait',

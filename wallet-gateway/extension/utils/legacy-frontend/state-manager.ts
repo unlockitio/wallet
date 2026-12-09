@@ -3,7 +3,10 @@
 
 import { storage } from 'wxt/utils/storage'
 import { browser } from 'wxt/browser'
-import { type AllowedRoute } from '@canton-network/core-wallet-ui-components'
+// The extension's own route list, not the shared one: the extension has pages
+// (such as /chat) that the remote web UI does not, so the stored intended page
+// must be typed against the routes this build can actually navigate to.
+import { type AllowedRoute } from './routing.js'
 import { destroyTokenKey } from './access-token-utils.js'
 import { createProxyService } from '@webext-core/proxy-service'
 import { AUTH_SERVICE_KEY } from '@/utils/constants'

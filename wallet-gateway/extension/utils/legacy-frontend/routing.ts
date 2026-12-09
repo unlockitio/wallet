@@ -4,6 +4,7 @@
 export const ALLOWED_ROUTES = [
     '/api-keys/add',
     '/api-keys',
+    '/chat',
     '/login',
     '/parties/add',
     '/parties',
@@ -32,6 +33,7 @@ export function isAllowedRoute(path: string): path is AllowedRoute {
 const ROUTE_TO_HTML_MAP: Record<AllowedRoute, string> = {
     '/api-keys/add': '/api-keys-add.html',
     '/api-keys': '/api-keys.html',
+    '/chat': '/chat.html',
     '/login': '/login.html',
     '/parties/add': '/parties-add.html',
     '/parties': '/parties.html',

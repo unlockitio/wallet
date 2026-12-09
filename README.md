@@ -218,6 +218,40 @@ Your `LLM_API_KEY` is sent to whatever `LLM_PROVIDER_BASE_URL` you configure, so
 use an `https://` provider unless the endpoint is on your own machine (a local
 Ollama over `http://localhost` is fine, since nothing leaves the host).
 
+#### Using the chat from the extension
+
+The extension has a chat page at **Chat** in the header menu. It calls the chat
+service directly at `http://127.0.0.1:8090/v1/chat`, so the service must be
+running and must accept the extension's origin. An unpacked extension's ID
+changes per install, so allow extension origins for local development:
+
+```bash
+# in .env, alongside the LLM provider settings
+CHAT_ALLOW_EXTENSION_ORIGINS=true
+```
+
+Then start the service and load the extension:
+
+```bash
+docker compose --profile chat up --build --wait
+pnpm --filter @canton-network/wallet-gateway-extension build
+```
+
+With `CHAT_ALLOW_EXTENSION_ORIGINS=true` the service accepts any
+`chrome-extension://` origin, matched on that prefix. Once you know the
+packaged extension's ID, prefer pinning it instead, which is an exact match
+and not a prefix:
+
+```bash
+CHAT_ALLOWED_ORIGINS=chrome-extension://<your-extension-id>
+```
+
+If the service is not running, the chat page says so and offers a retry; it
+does not fail silently. The assistant only explains wallet information: it
+cannot approve, sign, submit or execute anything, and this page sends no
+transaction. Conversations are held in memory only and are gone when the page
+closes.
+
 Work on the service itself with the toolchain in `llm-chat/rust-toolchain.toml`:
 
 ```bash
