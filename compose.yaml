@@ -39,3 +39,29 @@ services:
             timeout: 5s
             retries: 30
             start_period: 60s
+    llm-chat:
+        # Opt in with `--profile chat`; it needs a `.env`, so the default stack stays unaffected.
+        profiles: [chat]
+        build:
+            context: ./llm-chat
+        environment:
+            BIND_ADDR: 0.0.0.0:8090
+            # Your provider, model and key, from the unversioned `.env`. The service refuses to
+            # start without a base URL and a model; the key may be empty for keyless endpoints.
+            LLM_PROVIDER_BASE_URL: ${LLM_PROVIDER_BASE_URL:-}
+            LLM_MODEL: ${LLM_MODEL:-}
+            LLM_API_KEY: ${LLM_API_KEY:-}
+            LLM_TIMEOUT_SECS: ${LLM_TIMEOUT_SECS:-60}
+            LLM_MAX_TOKENS: ${LLM_MAX_TOKENS:-1024}
+            CHAT_ALLOWED_ORIGINS: ${CHAT_ALLOWED_ORIGINS:-}
+            # Off by default; see the README for enabling it during local extension development.
+            CHAT_ALLOW_EXTENSION_ORIGINS: ${CHAT_ALLOW_EXTENSION_ORIGINS:-false}
+        ports:
+            - '127.0.0.1:8090:8090'
+        healthcheck:
+            # The distroless image has no shell or curl, so the binary probes itself.
+            test: ['CMD', '/usr/local/bin/llm-chat', '--healthcheck']
+            interval: 10s
+            timeout: 3s
+            retries: 6
+            start_period: 5s

@@ -140,7 +140,8 @@ The first run downloads the checksum-verified Canton release used by `start:cant
 is healthy only once the JSON API is live and bootstrap has connected the
 synchronizer and created the local users and identity provider. Bootstrap can take
 several minutes on a fresh start.
-Ports 8889 (OAuth) and 5003 (Ledger JSON API) must be free; stop any locally running
+Ports 8889 (OAuth), 5003 (Ledger JSON API) and, with the `chat` profile, 8090
+(LLM chat service) must be free; stop any locally running
 mock OAuth server (e.g. `pnpm --filter @canton-network/mock-oauth2 dev`) first.
 No host Java, mise, or separate service terminals are needed for these services.
 
@@ -165,11 +166,66 @@ production.
 
 ### LLM provider settings (optional)
 
-Run `cp .env.example .env`. These settings are for the upcoming wallet chat
-assistant; no code reads them yet. The default is a free, keyless public
-third-party endpoint, so prompts leave your machine and you should not send
-secrets through it. See the comments in `.env.example`, and replace the values
-with your own OpenAI-compatible provider for real use.
+Run `cp .env.example .env`. These settings configure the LLM chat service below,
+which reads them from your `.env`; Compose supplies no provider of its own, and
+the service refuses to start without a base URL and a model. The values in
+`.env.example` point at a free, keyless public third-party endpoint, so prompts
+leave your machine and you should not send secrets through it. See the comments
+in `.env.example`, and replace the values with your own OpenAI-compatible
+provider for real use.
+
+### LLM chat service
+
+`llm-chat/` is a small Rust service that answers wallet help questions by
+forwarding them to the OpenAI-compatible provider you configured above. It is a
+bounded proxy: the provider URL, model, key and token budget come only from the
+environment, never from the caller. It holds no wallet authority and cannot
+approve, sign, submit or execute anything; its system prompt says so, and it
+refuses client-supplied `system` messages.
+
+It sits behind the `chat` profile, so it needs a `.env` and is started explicitly;
+the default `docker compose up --build --wait` is unaffected:
+
+```bash
+docker compose --profile chat up --build --wait
+```
+
+This starts it on `127.0.0.1:8090` alongside the other services. The service has
+no authentication of its own, so any local process that can reach port 8090 can
+spend your provider quota; keep it on loopback.
+
+```bash
+curl --silent --show-error http://127.0.0.1:8090/v1/chat \
+  --header 'content-type: application/json' \
+  --data '{"messages":[{"role":"user","content":"What is a party ID?"}]}'
+```
+
+The reply is `{"reply":"...","model":"..."}`. `GET /healthz` is liveness and
+`GET /readyz` reports the loaded configuration without calling the provider.
+Errors come back as problem-details JSON; a provider failure is a sanitized
+`502`/`504` that never includes your key. With reasoning models, a too-small
+`LLM_MAX_TOKENS` makes the provider return empty content, reported as
+`CHAT.UPSTREAM_UNUSABLE`.
+
+Browser access is restricted and there is no wildcard: set `CHAT_ALLOWED_ORIGINS`
+to a comma-separated allowlist of origins. For local extension development, where
+an unpacked extension's ID changes per install, set `CHAT_ALLOW_EXTENSION_ORIGINS=true`
+in your `.env` to accept any `chrome-extension://` origin. It is off by default,
+because it accepts _any_ extension ID; prefer listing the packaged extension's
+origin explicitly.
+
+Your `LLM_API_KEY` is sent to whatever `LLM_PROVIDER_BASE_URL` you configure, so
+use an `https://` provider unless the endpoint is on your own machine (a local
+Ollama over `http://localhost` is fine, since nothing leaves the host).
+
+Work on the service itself with the toolchain in `llm-chat/rust-toolchain.toml`:
+
+```bash
+cd llm-chat
+cargo test            # no network: upstream tests use an in-process mock provider
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+```
 
 ### Quick Start
 
