@@ -48,6 +48,8 @@ export class WgTransactionDetail extends BaseElement {
 
     @property() origin: string | null = null
 
+    @property() failureReason: string | null = null
+
     @property() backHref = ''
 
     @property({ type: Boolean }) isApproving = false
@@ -470,8 +472,18 @@ export class WgTransactionDetail extends BaseElement {
                 </section>
             </div>
 
-            ${this.renderActionButtons()}
+            ${this.renderFailureReason()} ${this.renderActionButtons()}
         `
+    }
+
+    private renderFailureReason() {
+        if (!this.failureReason) {
+            return nothing
+        }
+
+        return html`<div class="failure-reason alert alert-danger" role="alert">
+            ${this.failureReason}
+        </div>`
     }
 
     private renderActionButtons() {

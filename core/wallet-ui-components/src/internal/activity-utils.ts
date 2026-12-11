@@ -8,10 +8,10 @@ export function getActivityStatusTone(
 ): 'success' | 'warning' | 'danger' | 'default' {
     const normalized = status.toLowerCase()
 
-    if (normalized === 'executed' || normalized === 'signed') {
+    if (normalized === 'executed') {
         return 'success'
     }
-    if (normalized === 'pending') {
+    if (normalized === 'pending' || normalized === 'signed') {
         return 'warning'
     }
     if (normalized === 'failed' || normalized === 'rejected') {

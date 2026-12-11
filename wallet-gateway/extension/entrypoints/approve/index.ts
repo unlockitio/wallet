@@ -23,6 +23,12 @@ import { stateManager } from '@/utils/legacy-frontend/state-manager'
 import { detectCurrentOrigin } from '@/utils/legacy-frontend/listeners.js'
 import { toRelHref } from '@/utils/legacy-frontend/routing'
 import { showToast } from '@/utils/legacy-frontend/utils'
+import {
+    approvePageBannerMessage,
+    canApproveStatus,
+    transactionDetailDisabled,
+    type StatusBannerTone,
+} from './status-message.js'
 import '@/utils/legacy-frontend'
 
 @customElement('user-ui-approve')
@@ -33,6 +39,7 @@ export class ApproveUi extends BaseElement {
     @state() accessor isDeleting = false
     @state() accessor disabled = false
     @state() accessor errorMessage: string | null = null
+    @state() accessor errorTone: StatusBannerTone = 'danger'
     @state() accessor transactionId = ''
     @state() accessor commandId = ''
     @state() accessor partyId = ''
@@ -79,7 +86,7 @@ export class ApproveUi extends BaseElement {
     private get canApprove(): boolean {
         return (
             this.transactionLoaded &&
-            this.status === 'pending' &&
+            canApproveStatus(this.status) &&
             this.partyId.length > 0 &&
             this.errorMessage === null &&
             !this.actionInProgress
@@ -128,10 +135,12 @@ export class ApproveUi extends BaseElement {
     private async updateState(): Promise<void> {
         this.loading = true
         this.errorMessage = null
+        this.errorTone = 'danger'
 
         if (!this.transactionId) {
             this.errorMessage =
                 'The approval link is missing a transaction ID. Return to the dApp and prepare the transaction again.'
+            this.errorTone = 'danger'
             this.loading = false
             return
         }
@@ -164,8 +173,10 @@ export class ApproveUi extends BaseElement {
                     'This transaction could not be decoded and cannot be approved safely.'
             }
 
-            if (transaction.status !== 'pending') {
-                this.errorMessage ??= `This transaction is ${transaction.status} and can no longer be approved or rejected.`
+            const banner = approvePageBannerMessage(transaction.status)
+            if (banner && this.errorMessage === null) {
+                this.errorMessage = banner.message
+                this.errorTone = banner.tone
             }
             const wallets = await userClient.request({
                 method: 'listWallets',
@@ -201,6 +212,7 @@ export class ApproveUi extends BaseElement {
                 error instanceof Error
                     ? error.message
                     : 'The transaction could not be loaded. Return to the dApp and try again.'
+            this.errorTone = 'danger'
         } finally {
             this.loading = false
         }
@@ -314,8 +326,14 @@ export class ApproveUi extends BaseElement {
                 this.errorMessage
                     ? html`
                           <div
-                              class="approval-state alert alert-danger"
-                              role="alert"
+                              class="approval-state status-banner alert alert-${
+                                  this.errorTone
+                              }"
+                              role=${
+                                  this.errorTone === 'danger'
+                                      ? 'alert'
+                                      : 'status'
+                              }
                               aria-live="polite"
                           >
                               ${this.errorMessage}
@@ -323,6 +341,15 @@ export class ApproveUi extends BaseElement {
                       `
                     : nothing
             }
+            <!--
+                The shared component keeps offering Approve for a signed
+                transaction because the remote gateway executes external
+                provider signatures that way. The extension signs and
+                executes in one action, so here a signed transaction must not
+                look actionable: disabling it is consumer-side only and leaves
+                pending behaviour untouched, since canApproveStatus('pending')
+                is true and Reject is not rendered for signed.
+            -->
             <wg-transaction-detail
                 .commandId=${this.commandId}
                 .status=${this.status}
@@ -333,7 +360,10 @@ export class ApproveUi extends BaseElement {
                 .signedAt=${this.signedAt}
                 .isApproving=${this.isApproving}
                 .isDeleting=${this.isDeleting}
-                .disabled=${this.disabled}
+                .disabled=${transactionDetailDisabled(
+                    this.status,
+                    this.disabled
+                )}
                 @transaction-approve=${this.handleApprove}
                 @transaction-delete=${this.handleReject}
             ></wg-transaction-detail>
