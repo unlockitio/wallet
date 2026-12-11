@@ -112,6 +112,8 @@ export interface Transaction {
     userId?: string
     networkId?: string
     failureReason?: string
+    /** Internal ledger lookup hint captured durably before submission. */
+    preSubmitOffset?: number | null
 }
 
 export interface TransactionStatusUpdate {
@@ -119,6 +121,8 @@ export interface TransactionStatusUpdate {
     signedAt?: Date
     externalTxId?: string
     failureReason?: string
+    /** Internal ledger lookup hint captured durably before submission. */
+    preSubmitOffset?: number | null
 }
 
 export interface ListTransactionsOptions {

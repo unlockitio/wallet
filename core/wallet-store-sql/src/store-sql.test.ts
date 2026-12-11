@@ -778,6 +778,7 @@ implementations.forEach(([name, StoreImpl]) => {
                 commandId: 'cmd-immutable',
                 status: 'pending',
                 preparedTransaction: 'prepared-1',
+                preSubmitOffset: 0,
                 preparedTransactionHash: 'hash-1',
                 payload: { amount: 100 },
                 origin: 'https://safe.example',
@@ -800,6 +801,19 @@ implementations.forEach(([name, StoreImpl]) => {
             })
 
             const persisted = await store.getTransaction(initial.id)
+            expect(persisted?.preSubmitOffset).toBe(0)
+            await store.setTransactionStatus(initial.id, 'executed', {
+                preSubmitOffset: null,
+            })
+            expect(
+                (await store.getTransaction(initial.id))?.preSubmitOffset
+            ).toBeUndefined()
+            await store.setTransactionStatus(initial.id, 'executed', {
+                preSubmitOffset: 42,
+            })
+            expect(
+                (await store.getTransaction(initial.id))?.preSubmitOffset
+            ).toBe(42)
             expect(persisted?.preparedTransaction).toBe('prepared-1')
             expect(persisted?.preparedTransactionHash).toBe('hash-1')
             expect(persisted?.payload).toEqual({ result: 'ok' })

@@ -213,7 +213,23 @@ export class TransactionService {
         // The reader is the only ledger access the lookup gets, and it cannot
         // submit or sign.
         const completionReader = completionReaderFromLedgerClient(ledgerClient)
-        const offset = await captureLedgerEnd(completionReader)
+        // A repeated execute of the same signed transaction keeps the earliest
+        // offset: a later ledger end could start the lookup after the first
+        // submission's completion and hide an acceptance that already happened.
+        const offset =
+            transaction.preSubmitOffset ??
+            (await captureLedgerEnd(completionReader))
+        const persisted = await this.store.setTransactionStatus(
+            transaction.id,
+            'signed',
+            { preSubmitOffset: offset },
+            { expectedStatus: 'signed' }
+        )
+        if (!persisted) {
+            throw new Error(
+                `Execution status conflict for transaction ${transaction.id}`
+            )
+        }
 
         let result: ExecuteResult
         try {

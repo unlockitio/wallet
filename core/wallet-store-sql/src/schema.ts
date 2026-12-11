@@ -102,6 +102,8 @@ interface TransactionTable {
     createdAt: string | null
     signedAt: string | null
     externalTxId: string | null
+    failureReason: string | null
+    preSubmitOffset: number | null
 }
 
 interface MessageRawTable {
@@ -385,6 +387,8 @@ export const fromTransaction = (
         createdAt: transaction.createdAt?.toISOString() || null,
         signedAt: transaction.signedAt?.toISOString() || null,
         externalTxId: transaction.externalTxId ?? null,
+        failureReason: transaction.failureReason ?? null,
+        preSubmitOffset: transaction.preSubmitOffset ?? null,
     }
 }
 
@@ -411,6 +415,12 @@ export const toTransaction = (table: TransactionTable): Transaction => {
 
     if (table.externalTxId) {
         result.externalTxId = table.externalTxId
+    }
+    if (table.failureReason !== null && table.failureReason !== undefined) {
+        result.failureReason = table.failureReason
+    }
+    if (table.preSubmitOffset !== null && table.preSubmitOffset !== undefined) {
+        result.preSubmitOffset = Number(table.preSubmitOffset)
     }
 
     return result

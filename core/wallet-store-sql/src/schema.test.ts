@@ -194,6 +194,8 @@ describe('schema mappers', () => {
                 createdAt,
                 signedAt,
                 externalTxId: 'ext-1',
+                preSubmitOffset: 42,
+                failureReason: 'ledger rejected',
                 networkId: 'net-1',
                 userId: 'user-1',
             }

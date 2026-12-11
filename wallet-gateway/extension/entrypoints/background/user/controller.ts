@@ -1,7 +1,11 @@
 // Copyright (c) 2025-2026 Digital Asset (Switzerland) GmbH and/or its affiliates. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-import { LedgerClient } from '@canton-network/core-ledger-client'
+import {
+    LedgerClient,
+    completionReaderFromLedgerClient,
+} from '@canton-network/core-ledger-client'
+import { checkTransactionStatus } from './check-transaction-status.js'
 import buildController from './rpc-gen/index.js'
 import {
     SigningProvider,
@@ -67,6 +71,14 @@ function toAuthDto(auth: Auth): ApiNetwork['auth'] {
                 scope: auth.scope,
             }
     }
+}
+
+/** Acting party recorded in the prepared transaction's payload, if any. */
+function actingPartyFromPayload(payload: unknown): string | undefined {
+    const actAs = (payload as { actAs?: unknown } | undefined)?.actAs
+    return Array.isArray(actAs) && typeof actAs[0] === 'string'
+        ? actAs[0]
+        : undefined
 }
 
 function toNetworkDto(network: Network): ApiNetwork {
@@ -460,6 +472,9 @@ export const userController = (
                 ...(transaction.externalTxId && {
                     externalTxId: transaction.externalTxId,
                 }),
+                ...(transaction.failureReason && {
+                    failureReason: transaction.failureReason,
+                }),
             }
         },
         listTransactions: async () => {
@@ -504,8 +519,45 @@ export const userController = (
         removeApiKey: async () => {
             throw new Error('Function removeApiKey not implemented.')
         },
-        getTransactionStatus: async () => {
-            throw new Error('Function getTransactionStatus not implemented.')
+        getTransactionStatus: async (params) => {
+            const context = assertConnected(await AuthService.loadAuthContext())
+            const store = await getStore()
+            if (!(await store.getSession(context.accessToken))) {
+                throw new Error('No active session found')
+            }
+            const transaction = await store.getTransaction(params.transactionId)
+            if (!transaction) throw new Error('No transaction found')
+            // The signed and missing-offset guards live in the check path, so
+            // its "No submission was attempted" wording stays the only one.
+            const network = await store.getCurrentNetwork()
+            if (!network) throw new Error('No network session found')
+            const wallets = await store.getWallets()
+            // The transaction's own acting party decides whose completions are
+            // read; params and the primary wallet are only fallbacks.
+            const actingPartyId =
+                actingPartyFromPayload(transaction.payload) ?? params.partyId
+            const wallet = actingPartyId
+                ? wallets.find(
+                      (candidate) => candidate.partyId === actingPartyId
+                  )
+                : await store.getPrimaryWallet()
+            if (!wallet) throw new Error('Requested wallet not found for user')
+            const ledger = new LedgerClient({
+                baseUrl: new URL(network.ledgerApi.baseUrl),
+                logger: pinoLogger,
+                accessTokenProvider: AuthTokenProvider.fromToken(
+                    context.accessToken,
+                    pinoLogger
+                ),
+            })
+            return checkTransactionStatus(
+                store,
+                completionReaderFromLedgerClient(ledger),
+                context.userId,
+                wallet.partyId,
+                transaction.id,
+                pinoLogger
+            )
         },
         listSigningProviderKeys: async () => {
             throw new Error('Function listSigningProviderKeys not implemented.')

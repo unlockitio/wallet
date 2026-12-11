@@ -49,6 +49,7 @@ type CompletionsFailureMode = 'first-only' | 'always'
 type Injection = {
     /** Arms the handlers; nothing is faulted before the approval. */
     arm: () => void
+    removeCompletionFault: () => void
     /** Handler hits for the signed submission, armed ones only. */
     executeAndWaitHits: () => number
     /** Submissions actually forwarded to Canton. */
@@ -75,6 +76,7 @@ async function injectLedgerFaults(
     completionsFailureMode: CompletionsFailureMode
 ): Promise<Injection> {
     let armed = false
+    let completionFaultRemoved = false
     let executeAndWaitHits = 0
     let executeAndWaitForwarded = 0
     let forwardedStatus: number | undefined
@@ -110,7 +112,8 @@ async function injectLedgerFaults(
         }
         completionsHits += 1
         const fail =
-            completionsFailureMode === 'always' || completionsHits === 1
+            !completionFaultRemoved &&
+            (completionsFailureMode === 'always' || completionsHits === 1)
         if (fail) {
             completionsFailed += 1
             await route.fulfill({
@@ -126,6 +129,9 @@ async function injectLedgerFaults(
     return {
         arm: () => {
             armed = true
+        },
+        removeCompletionFault: () => {
+            completionFaultRemoved = true
         },
         executeAndWaitHits: () => executeAndWaitHits,
         executeAndWaitForwarded: () => executeAndWaitForwarded,
@@ -306,5 +312,21 @@ test('does not claim success when every completion lookup keeps failing', async 
         // Retried to the deadline, every attempt faulted.
         expect(injection.completionsHits()).toBeGreaterThanOrEqual(2)
         expect(injection.completionsFailed()).toBe(injection.completionsHits())
+    })
+
+    await test.step('recover after reload through read-only Check status', async () => {
+        injection.removeCompletionFault()
+        await extensionPage.reload()
+        await expect(
+            extensionPage.getByRole('button', { name: 'Approve', exact: true })
+        ).toBeDisabled()
+        await extensionPage
+            .getByRole('button', { name: 'Check status', exact: true })
+            .click()
+        await expect(
+            extensionPage.getByText('Activity executed successfully')
+        ).toBeVisible({ timeout: 90_000 })
+        expect(injection.executeAndWaitHits()).toBe(1)
+        expect(injection.executeAndWaitForwarded()).toBe(1)
     })
 })

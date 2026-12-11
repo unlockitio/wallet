@@ -33,6 +33,7 @@ import {
     executionFailureHandling,
     unknownOutcomeNoticeAfterRefresh,
 } from './execution-failure.js'
+import { canCheckStatus, checkStatusMessage } from './check-status-message.js'
 import '@/utils/legacy-frontend'
 
 @customElement('user-ui-approve')
@@ -41,9 +42,11 @@ export class ApproveUi extends BaseElement {
     @state() accessor transactionLoaded = false
     @state() accessor isApproving = false
     @state() accessor isDeleting = false
+    @state() accessor isChecking = false
+    @state() accessor failureReason: string | null = null
     @state() accessor disabled = false
     @state() accessor errorMessage: string | null = null
-    @state() accessor errorTone: StatusBannerTone = 'danger'
+    @state() accessor errorTone: StatusBannerTone | 'success' = 'danger'
     @state() accessor transactionId = ''
     @state() accessor commandId = ''
     @state() accessor partyId = ''
@@ -162,6 +165,7 @@ export class ApproveUi extends BaseElement {
             this.txHash = transaction.preparedTransactionHash
             this.tx = transaction.preparedTransaction
             this.status = transaction.status
+            this.failureReason = transaction.failureReason || null
             this.createdAt = transaction.createdAt || null
             this.signedAt = transaction.signedAt || null
 
@@ -320,6 +324,40 @@ export class ApproveUi extends BaseElement {
         }
     }
 
+    private async handleCheckStatus(): Promise<void> {
+        if (!canCheckStatus(this.status, this.isChecking)) return
+        this.isChecking = true
+        try {
+            const client = await this.createClient()
+            await client.request({
+                method: 'getTransactionStatus',
+                params: {
+                    transactionId: this.transactionId,
+                    partyId: this.partyId,
+                },
+            })
+            await this.updateState()
+            this.errorMessage = checkStatusMessage(this.status)
+            this.errorTone =
+                this.status === 'executed'
+                    ? 'success'
+                    : this.status === 'failed'
+                      ? 'danger'
+                      : 'warning'
+        } catch (error) {
+            await this.updateState()
+            if (this.status === 'signed') {
+                this.errorMessage =
+                    error instanceof Error
+                        ? error.message
+                        : "Can't determine automatically. No transaction was resubmitted."
+                this.errorTone = 'warning'
+            }
+        } finally {
+            this.isChecking = false
+        }
+    }
+
     protected override render() {
         if (this.loading && !this.transactionLoaded) {
             return html`<wg-loading-state
@@ -354,6 +392,19 @@ export class ApproveUi extends BaseElement {
                               aria-live="polite"
                           >
                               ${this.errorMessage}
+                              ${
+                                  this.status === 'signed'
+                                      ? html`
+                                            <button
+                                                class="btn btn-outline-primary ms-3"
+                                                ?disabled=${!canCheckStatus(this.status, this.isChecking)}
+                                                @click=${this.handleCheckStatus}
+                                            >
+                                                ${this.isChecking ? 'Checking…' : 'Check status'}
+                                            </button>
+                                        `
+                                      : nothing
+                              }
                           </div>
                       `
                     : nothing
@@ -370,6 +421,7 @@ export class ApproveUi extends BaseElement {
             <wg-transaction-detail
                 .commandId=${this.commandId}
                 .status=${this.status}
+                .failureReason=${this.failureReason}
                 .txHash=${this.txHash}
                 .tx=${this.tx}
                 .parsed=${this.txParsed}

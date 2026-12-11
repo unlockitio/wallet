@@ -461,6 +461,10 @@ export class StoreInternal implements Store, AuthAware<StoreInternal> {
         const signedAt = updates.signedAt ?? existing.signedAt
         const externalTxId = updates.externalTxId ?? existing.externalTxId
         const failureReason = updates.failureReason ?? existing.failureReason
+        const preSubmitOffset =
+            updates.preSubmitOffset !== undefined
+                ? updates.preSubmitOffset
+                : existing.preSubmitOffset
 
         return {
             id: existing.id,
@@ -476,6 +480,7 @@ export class StoreInternal implements Store, AuthAware<StoreInternal> {
             ...(signedAt !== undefined && { signedAt }),
             ...(externalTxId !== undefined && { externalTxId }),
             ...(failureReason !== undefined && { failureReason }),
+            ...(preSubmitOffset !== undefined && { preSubmitOffset }),
         }
     }
 

@@ -327,6 +327,73 @@ describe('TransactionService.execute completion recovery', () => {
         }
     }
 
+    it('persists the offset before any submission', async () => {
+        const s = setup()
+        await s.execute()
+        expect(s.store.setTransactionStatus).toHaveBeenCalledWith(
+            'tx-1',
+            'signed',
+            { preSubmitOffset: 10 },
+            { expectedStatus: 'signed' }
+        )
+        expect(
+            s.store.setTransactionStatus.mock.invocationCallOrder[0]
+        ).toBeLessThan(s.postWithRetry.mock.invocationCallOrder[0]!)
+    })
+
+    it('never submits when the ledger end cannot be captured', async () => {
+        const s = setup()
+        s.getWithRetry.mockRejectedValueOnce(
+            new Error('ledger end unavailable')
+        )
+        await expect(s.execute()).rejects.toThrow('ledger end unavailable')
+        expect(s.postWithRetry).not.toHaveBeenCalled()
+        expect(s.store.setTransactionStatus).not.toHaveBeenCalled()
+    })
+
+    it('never submits when the offset write loses the CAS', async () => {
+        const s = setup()
+        s.store.setTransactionStatus.mockResolvedValueOnce(false)
+        await expect(s.execute()).rejects.toThrow(
+            'Execution status conflict for transaction tx-1'
+        )
+        expect(s.postWithRetry).not.toHaveBeenCalled()
+    })
+
+    it('never submits when the offset write itself fails', async () => {
+        const s = setup()
+        s.store.setTransactionStatus.mockRejectedValueOnce(
+            new Error('store unavailable')
+        )
+        await expect(s.execute()).rejects.toThrow('store unavailable')
+        expect(s.postWithRetry).not.toHaveBeenCalled()
+    })
+
+    it('keeps the earliest offset on a repeated execute', async () => {
+        const stored: Transaction = { ...signedTransaction, preSubmitOffset: 3 }
+        const store = createStore(stored)
+        const { driver } = createDriver(
+            vi.fn().mockResolvedValue({ signature: 'driver-signature' })
+        )
+        const ledger = createLedgerClient()
+        const service = new TransactionService(store, logger, driver)
+        await service.execute(
+            USER_ID,
+            wallet,
+            stored,
+            executeParams,
+            ledger.client
+        )
+        expect(store.setTransactionStatus).toHaveBeenCalledWith(
+            'tx-1',
+            'signed',
+            { preSubmitOffset: 3 },
+            { expectedStatus: 'signed' }
+        )
+        // The later ledger end must not replace the earlier offset.
+        expect(ledger.getWithRetry).not.toHaveBeenCalled()
+    })
+
     it('recovers acceptance after a raw 503 without resubmitting or resigning', async () => {
         const s = setup()
         s.postWithRetry
@@ -444,7 +511,14 @@ describe('TransactionService.execute completion recovery', () => {
             await expect(s.execute()).rejects.toThrow(
                 'Execution outcome unknown for command cmd-1'
             )
-            expect(s.store.setTransactionStatus).not.toHaveBeenCalled()
+            expect(
+                s.store.setTransactionStatus
+            ).toHaveBeenCalledExactlyOnceWith(
+                'tx-1',
+                'signed',
+                { preSubmitOffset: 10 },
+                { expectedStatus: 'signed' }
+            )
             expect(s.postWithRetry.mock.calls.length).toBeLessThanOrEqual(17)
             expect(s.postWithRetry.mock.calls[1]?.[4].signal.aborted).toBe(true)
         },
@@ -481,7 +555,14 @@ describe('TransactionService.execute completion recovery', () => {
             await vi.advanceTimersByTimeAsync(120_000)
             await assertion
             expect(s.postWithRetry.mock.calls[1]?.[4].signal.aborted).toBe(true)
-            expect(s.store.setTransactionStatus).not.toHaveBeenCalled()
+            expect(
+                s.store.setTransactionStatus
+            ).toHaveBeenCalledExactlyOnceWith(
+                'tx-1',
+                'signed',
+                { preSubmitOffset: 10 },
+                { expectedStatus: 'signed' }
+            )
         } finally {
             vi.useRealTimers()
         }
@@ -546,7 +627,14 @@ describe('TransactionService.execute completion recovery', () => {
             expect(pages.length).toBeGreaterThan(1)
             expect(pages.length).toBeLessThanOrEqual(16)
             expect(s.postWithRetry.mock.calls[1]?.[4].signal.aborted).toBe(true)
-            expect(s.store.setTransactionStatus).not.toHaveBeenCalled()
+            expect(
+                s.store.setTransactionStatus
+            ).toHaveBeenCalledExactlyOnceWith(
+                'tx-1',
+                'signed',
+                { preSubmitOffset: 10 },
+                { expectedStatus: 'signed' }
+            )
         } finally {
             vi.useRealTimers()
         }
@@ -630,7 +718,14 @@ describe('TransactionService.execute completion recovery', () => {
             deadline.abort(new Error('deadline'))
             await assertion
             expect(s.postWithRetry.mock.calls.length).toBe(callsBefore)
-            expect(s.store.setTransactionStatus).not.toHaveBeenCalled()
+            expect(
+                s.store.setTransactionStatus
+            ).toHaveBeenCalledExactlyOnceWith(
+                'tx-1',
+                'signed',
+                { preSubmitOffset: 10 },
+                { expectedStatus: 'signed' }
+            )
         } finally {
             timeout.mockRestore()
             vi.useRealTimers()
@@ -648,7 +743,12 @@ describe('TransactionService.execute completion recovery', () => {
         })
         expect(s.postWithRetry).toHaveBeenCalledTimes(17)
         expect(s.postWithRetry.mock.calls[1]?.[4].signal.aborted).toBe(true)
-        expect(s.store.setTransactionStatus).not.toHaveBeenCalled()
+        expect(s.store.setTransactionStatus).toHaveBeenCalledExactlyOnceWith(
+            'tx-1',
+            'signed',
+            { preSubmitOffset: 10 },
+            { expectedStatus: 'signed' }
+        )
     })
 
     it('submits once with explicit no-retry options', async () => {
@@ -693,7 +793,9 @@ describe('TransactionService.execute completion recovery', () => {
                 updateId: undefined,
             }),
         ])
-        s.store.setTransactionStatus.mockResolvedValueOnce(false)
+        s.store.setTransactionStatus
+            .mockResolvedValueOnce(true)
+            .mockResolvedValueOnce(false)
         await expect(s.execute()).rejects.toThrow(
             'Execution status conflict for transaction tx-1'
         )
@@ -707,11 +809,11 @@ describe('TransactionService.execute completion recovery', () => {
                 updateId: undefined,
             }),
         ])
-        s.store.setTransactionStatus.mockRejectedValueOnce(
-            new Error('store unavailable')
-        )
+        s.store.setTransactionStatus
+            .mockResolvedValueOnce(true)
+            .mockRejectedValueOnce(new Error('store unavailable'))
         await expect(s.execute()).rejects.toThrow('store unavailable')
-        expect(s.store.setTransactionStatus).toHaveBeenCalledTimes(1)
+        expect(s.store.setTransactionStatus).toHaveBeenCalledTimes(2)
     })
 
     it('cancels a pending completion request at the genuine deadline', async () => {
@@ -740,7 +842,14 @@ describe('TransactionService.execute completion recovery', () => {
             expect(timeout).toHaveBeenCalledWith(60_000)
             expect(s.postWithRetry.mock.calls[1]?.[4].signal.aborted).toBe(true)
             expect(s.postWithRetry).toHaveBeenCalledTimes(2)
-            expect(s.store.setTransactionStatus).not.toHaveBeenCalled()
+            expect(
+                s.store.setTransactionStatus
+            ).toHaveBeenCalledExactlyOnceWith(
+                'tx-1',
+                'signed',
+                { preSubmitOffset: 10 },
+                { expectedStatus: 'signed' }
+            )
         } finally {
             timeout.mockRestore()
         }
@@ -770,7 +879,9 @@ describe('TransactionService.execute completion recovery', () => {
         s.postWithRetry
             .mockRejectedValueOnce('503')
             .mockResolvedValueOnce([completion()])
-        s.store.setTransactionStatus.mockResolvedValueOnce(false)
+        s.store.setTransactionStatus
+            .mockResolvedValueOnce(true)
+            .mockResolvedValueOnce(false)
         s.store.getTransaction.mockResolvedValueOnce({
             ...signedTransaction,
             status: 'executed',
@@ -786,7 +897,9 @@ describe('TransactionService.execute completion recovery', () => {
         s.postWithRetry
             .mockRejectedValueOnce('503')
             .mockResolvedValueOnce([completion()])
-        s.store.setTransactionStatus.mockResolvedValueOnce(false)
+        s.store.setTransactionStatus
+            .mockResolvedValueOnce(true)
+            .mockResolvedValueOnce(false)
         s.store.getTransaction.mockResolvedValueOnce({
             ...signedTransaction,
             status: 'failed',
