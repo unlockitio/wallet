@@ -660,6 +660,72 @@ describe('dappController', () => {
             })
         })
 
+        it('prepares the ledger command under the stored commandId when the dApp omits one', async () => {
+            // The prepared command and the stored transaction must share one
+            // id, or no completion can ever be matched back to the
+            // transaction. `v4` is mocked, so a second generated id here would
+            // be `undefined` and the mismatch would be silent in production.
+            mockUuidV4.mockReturnValueOnce('generated-command-id')
+            mockUuidV4.mockReturnValueOnce('transaction-id')
+            ledgerMocks.postWithRetry.mockResolvedValueOnce({
+                preparedTransaction: 'prepared-blob',
+                preparedTransactionHash: 'hash',
+            })
+            const store = await createStore(logger, auth)
+            const setTransactionSpy = vi.spyOn(store, 'setTransaction')
+            const controller = createController(
+                store,
+                notificationService,
+                logger,
+                auth
+            )
+
+            await controller.prepareExecute(prepareParams as never)
+
+            const preparedCommandId =
+                ledgerMocks.postWithRetry.mock.calls[0][1].commandId
+            const storedCommandId =
+                setTransactionSpy.mock.calls[0]?.[0]?.commandId
+
+            expect(preparedCommandId).toBe('generated-command-id')
+            expect(storedCommandId).toBe('generated-command-id')
+            expect(preparedCommandId).toBe(storedCommandId)
+            // Exactly two ids are minted: the command id and the transaction
+            // id. A third call would mean something generated its own again.
+            expect(mockUuidV4).toHaveBeenCalledTimes(2)
+        })
+
+        it('prepares the ledger command under the dApp-supplied commandId', async () => {
+            mockUuidV4.mockReturnValueOnce('transaction-id')
+            ledgerMocks.postWithRetry.mockResolvedValueOnce({
+                preparedTransaction: 'prepared-blob',
+                preparedTransactionHash: 'hash',
+            })
+            const store = await createStore(logger, auth)
+            const setTransactionSpy = vi.spyOn(store, 'setTransaction')
+            const controller = createController(
+                store,
+                notificationService,
+                logger,
+                auth
+            )
+
+            await controller.prepareExecute({
+                ...prepareParams,
+                commandId: 'dapp-command-id',
+            } as never)
+
+            const preparedCommandId =
+                ledgerMocks.postWithRetry.mock.calls[0][1].commandId
+            const storedCommandId =
+                setTransactionSpy.mock.calls[0]?.[0]?.commandId
+
+            expect(preparedCommandId).toBe('dapp-command-id')
+            expect(storedCommandId).toBe('dapp-command-id')
+            expect(preparedCommandId).toBe(storedCommandId)
+            expect(mockUuidV4).toHaveBeenCalledTimes(1)
+        })
+
         it('fetches synchronizerId from ledger when not on network', async () => {
             const networkWithoutSync: StoreNetwork = {
                 ...storeNetwork,

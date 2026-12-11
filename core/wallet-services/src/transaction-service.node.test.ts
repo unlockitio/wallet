@@ -112,6 +112,35 @@ function walletWithProvider(signingProviderId: SigningProvider): Wallet {
     return { ...wallet, signingProviderId }
 }
 
+/** Ledger-end read the submission path performs before posting. */
+function ledgerEndReader(offset = 10) {
+    return vi.fn().mockResolvedValue({ offset })
+}
+
+/** A ledger end the submission path must refuse to proceed on. */
+function unusableLedgerEndReader() {
+    return vi.fn().mockResolvedValue({})
+}
+
+/** One completion page entry for the command under test. */
+function completion(overrides: Record<string, unknown> = {}) {
+    return {
+        completionResponse: {
+            Completion: {
+                value: {
+                    userId: authContext.userId,
+                    actAs: [wallet.partyId],
+                    commandId: pendingTransaction.commandId,
+                    status: { code: 0 },
+                    updateId: 'completion-update-1',
+                    offset: 22,
+                    ...overrides,
+                },
+            },
+        },
+    }
+}
+
 function createDriver(options: {
     signTransaction?: ReturnType<typeof vi.fn>
     getTransaction?: ReturnType<typeof vi.fn>
@@ -739,17 +768,28 @@ describe('TransactionService', () => {
                 expect(emit).not.toHaveBeenCalled()
             })
 
-            it('records failed with a failureReason when ledger rejects an external submission', async () => {
+            it('records failed with a failureReason when the ledger really rejected the submission', async () => {
                 const getTransaction = vi.fn().mockResolvedValue({
                     status: 'signed',
                     signature: 'sig',
                 })
 
+                // The submit call fails, and the ledger's own completion says
+                // the command was rejected: that is a definite failure.
                 const postWithRetry = vi
                     .fn()
-                    .mockRejectedValue(
+                    .mockRejectedValueOnce(
                         new Error('INVALID_ARGUMENT: bad signature')
                     )
+                    .mockResolvedValueOnce([
+                        completion({
+                            status: {
+                                code: 3,
+                                message: 'INVALID_ARGUMENT: bad signature',
+                            },
+                            updateId: undefined,
+                        }),
+                    ])
                 const store = createStore(signedWithExternal)
 
                 const service = createService(
@@ -769,7 +809,10 @@ describe('TransactionService', () => {
                         walletWithProvider(SigningProvider.BITGO),
                         signedWithExternal,
                         executeParams,
-                        { postWithRetry } as unknown as LedgerClient,
+                        {
+                            postWithRetry,
+                            getWithRetry: ledgerEndReader(),
+                        } as unknown as LedgerClient,
                         authContext,
                         network
                     )
@@ -778,7 +821,8 @@ describe('TransactionService', () => {
                 expect(store.setTransactionStatus).toHaveBeenCalledWith(
                     pendingTransaction.id,
                     'failed',
-                    { failureReason: 'INVALID_ARGUMENT: bad signature' }
+                    { failureReason: 'INVALID_ARGUMENT: bad signature' },
+                    { expectedStatus: 'signed' }
                 )
             })
         })
@@ -918,6 +962,68 @@ describe('TransactionService', () => {
                 )
                 expect(result).toEqual({ updateId: 'ledger-update-1' })
             })
+
+            /**
+             * The participant path re-prepares the command from
+             * `transaction.payload`, which is the dApp's original params. Those
+             * params may carry no command id, or a different one, so the
+             * stored `commandId` has to be forced in: otherwise
+             * `ledgerPrepareParams` mints a fresh id, the ledger submits under
+             * an id nothing else knows, and no completion can be matched back
+             * to the transaction.
+             */
+            function participantSetup(payload: Record<string, unknown>) {
+                const transaction = { ...signedTransaction, payload }
+                const store = createStore(transaction)
+                const service = createService(store, {}, notifier, logger)
+                const submit = vi
+                    .fn()
+                    .mockResolvedValue({ updateId: 'ledger-update-1' })
+                const execute = () =>
+                    service.execute(
+                        authContext.userId,
+                        walletWithProvider(SigningProvider.PARTICIPANT),
+                        transaction,
+                        executeParams,
+                        {
+                            postWithRetry: submit,
+                            getSynchronizerId: vi.fn(),
+                        } as unknown as LedgerClient,
+                        authContext,
+                        network
+                    )
+                return { execute, submit }
+            }
+
+            it('submits under the stored commandId when the payload carries none', async () => {
+                const { execute, submit } = participantSetup({ commands: [] })
+
+                await execute()
+
+                expect(submit).toHaveBeenCalledWith(
+                    '/v2/commands/submit-and-wait',
+                    expect.objectContaining({
+                        commandId: signedTransaction.commandId,
+                    })
+                )
+                // Pinned explicitly: a generated id would be some other
+                // string, and `objectContaining` alone would not say which.
+                expect(submit.mock.calls[0]?.[1].commandId).toBe('cmd-1')
+            })
+
+            it('lets the stored commandId win over a different one in the payload', async () => {
+                const { execute, submit } = participantSetup({
+                    commandId: 'other',
+                    commands: [],
+                })
+
+                await execute()
+
+                expect(submit.mock.calls[0]?.[1].commandId).toBe(
+                    signedTransaction.commandId
+                )
+                expect(submit.mock.calls[0]?.[1].commandId).not.toBe('other')
+            })
         })
 
         describe('external signing providers', () => {
@@ -963,15 +1069,29 @@ describe('TransactionService', () => {
                         delete wkSignedTx.externalTxId
                     }
 
+                    const getWithRetry = ledgerEndReader()
+
                     const result = await service.execute(
                         providerAuthContext.userId,
                         walletWithProvider(signingProviderId),
                         wkSignedTx || signedWithExternal,
                         executeParams,
-                        { postWithRetry } as unknown as LedgerClient,
+                        {
+                            postWithRetry,
+                            getWithRetry,
+                        } as unknown as LedgerClient,
                         providerAuthContext,
                         network
                     )
+
+                    // Ledger end is captured before the submission, so a
+                    // failed submit can still be reconciled.
+                    expect(getWithRetry).toHaveBeenCalledWith(
+                        '/v2/state/ledger-end'
+                    )
+                    expect(
+                        getWithRetry.mock.invocationCallOrder[0]
+                    ).toBeLessThan(postWithRetry.mock.invocationCallOrder[0]!)
 
                     expect(postWithRetry).toHaveBeenCalledWith(
                         '/v2/interactive-submission/executeAndWait',
@@ -989,23 +1109,19 @@ describe('TransactionService', () => {
                                 ],
                             }),
                         }),
+                        // One attempt only: retrying SUBMISSION_ALREADY_IN_FLIGHT
+                        // would resubmit an already-signed payload.
                         {
-                            retries: 20,
-                            delayMs: 3000,
-                            cantonErrorKeys: [
-                                'SEQUENCER_REQUEST_FAILED',
-                                'SEQUENCER_BACKPRESSURE',
-                                'SUBMISSION_ALREADY_IN_FLIGHT',
-                                'LOCAL_VERDICT_TIMEOUT',
-                                'NOT_SEQUENCED_TIMEOUT',
-                                'NO_VIEW_WITH_VALID_RECIPIENTS',
-                            ],
+                            retries: 1,
+                            delayMs: 0,
+                            cantonErrorKeys: [],
                         }
                     )
                     expect(store.setTransactionStatus).toHaveBeenCalledWith(
                         pendingTransaction.id,
                         'executed',
-                        { payload: { updateId: 'external-update-1' } }
+                        { payload: { updateId: 'external-update-1' } },
+                        { expectedStatus: 'signed' }
                     )
                     expect(result).toEqual({ updateId: 'external-update-1' })
                 }
@@ -1041,7 +1157,10 @@ describe('TransactionService', () => {
                         walletWithProvider(signingProviderId),
                         signedWithExternal,
                         executeParams,
-                        { postWithRetry } as unknown as LedgerClient,
+                        {
+                            postWithRetry,
+                            getWithRetry: ledgerEndReader(),
+                        } as unknown as LedgerClient,
                         authContext,
                         network
                     )
@@ -1049,6 +1168,344 @@ describe('TransactionService', () => {
                     'Invalid auth context (missing email) for SigningProvider BlockDaemon'
                 )
             })
+        })
+
+        describe('completion reconciliation after a failed submission', () => {
+            function setup(
+                postWithRetry: ReturnType<typeof vi.fn>,
+                getWithRetry = ledgerEndReader()
+            ) {
+                const store = createStore(signedWithExternal)
+                const service = createService(
+                    store,
+                    {
+                        [SigningProvider.BITGO]: createDriver({
+                            getTransaction: vi.fn().mockResolvedValue({
+                                status: 'signed',
+                                signature: 'sig',
+                            }),
+                        }),
+                    },
+                    notifier,
+                    logger
+                )
+                const execute = () =>
+                    service.execute(
+                        authContext.userId,
+                        walletWithProvider(SigningProvider.BITGO),
+                        signedWithExternal,
+                        executeParams,
+                        {
+                            postWithRetry,
+                            getWithRetry,
+                        } as unknown as LedgerClient,
+                        authContext,
+                        network
+                    )
+                return { store, execute, postWithRetry, getWithRetry }
+            }
+
+            function submissionCalls(postWithRetry: ReturnType<typeof vi.fn>) {
+                return postWithRetry.mock.calls.filter(
+                    ([path]) =>
+                        path === '/v2/interactive-submission/executeAndWait'
+                )
+            }
+
+            it('records executed when a thrown 503 hid an accepted command', async () => {
+                const s = setup(
+                    vi
+                        .fn()
+                        .mockRejectedValueOnce('503 pekko request timeout')
+                        .mockResolvedValueOnce([completion()])
+                )
+
+                await expect(s.execute()).resolves.toEqual({
+                    updateId: 'completion-update-1',
+                    completionOffset: 22,
+                })
+                expect(s.store.setTransactionStatus).toHaveBeenCalledWith(
+                    pendingTransaction.id,
+                    'executed',
+                    {
+                        payload: {
+                            updateId: 'completion-update-1',
+                            completionOffset: 22,
+                        },
+                    },
+                    { expectedStatus: 'signed' }
+                )
+                expect(s.store.setTransactionStatus).not.toHaveBeenCalledWith(
+                    pendingTransaction.id,
+                    'failed',
+                    expect.anything(),
+                    expect.anything()
+                )
+                expect(emit).toHaveBeenCalledWith(
+                    'txChanged',
+                    expect.objectContaining({ status: 'executed' })
+                )
+            })
+
+            it('does not submit a second time while reconciling', async () => {
+                const s = setup(
+                    vi
+                        .fn()
+                        .mockRejectedValueOnce('503 pekko request timeout')
+                        .mockResolvedValueOnce([completion()])
+                )
+
+                await s.execute()
+
+                expect(submissionCalls(s.postWithRetry)).toHaveLength(1)
+                expect(
+                    s.postWithRetry.mock.calls.filter(
+                        ([path]) => path === '/v2/commands/completions'
+                    )
+                ).toHaveLength(1)
+            })
+
+            it('records failed for a definite rejection found in the completions', async () => {
+                const s = setup(
+                    vi
+                        .fn()
+                        .mockRejectedValueOnce(new Error('503'))
+                        .mockResolvedValueOnce([
+                            completion({
+                                status: {
+                                    code: 7,
+                                    message: 'permission denied',
+                                },
+                                updateId: undefined,
+                            }),
+                        ])
+                )
+
+                const error = await s.execute().then(
+                    () => {
+                        throw new Error('execute resolved unexpectedly')
+                    },
+                    (rejection: unknown) => rejection
+                )
+
+                expect((error as Error).name).toBe(
+                    'LedgerExecutionRejectedError'
+                )
+                expect((error as Error).message).toContain('permission denied')
+                expect(s.store.setTransactionStatus).toHaveBeenCalledWith(
+                    pendingTransaction.id,
+                    'failed',
+                    { failureReason: 'permission denied' },
+                    { expectedStatus: 'signed' }
+                )
+                expect(emit).toHaveBeenCalledWith(
+                    'txChanged',
+                    expect.objectContaining({ status: 'failed' })
+                )
+            })
+
+            it('does not submit at all when the ledger-end capture fails', async () => {
+                const s = setup(
+                    vi.fn().mockResolvedValue({ updateId: 'never' }),
+                    vi.fn().mockRejectedValue(new Error('503 ledger end'))
+                )
+
+                await expect(s.execute()).rejects.toThrow('503 ledger end')
+                expect(s.postWithRetry).not.toHaveBeenCalled()
+                expect(s.store.setTransactionStatus).not.toHaveBeenCalled()
+            })
+
+            it('does not submit when the ledger end is unusable', async () => {
+                const s = setup(
+                    vi.fn().mockResolvedValue({ updateId: 'never' }),
+                    unusableLedgerEndReader()
+                )
+
+                await expect(s.execute()).rejects.toThrow(
+                    'Cannot capture ledger end before execution'
+                )
+                expect(s.postWithRetry).not.toHaveBeenCalled()
+                expect(s.store.setTransactionStatus).not.toHaveBeenCalled()
+            })
+
+            it('leaves the transaction signed and throws an unknown-outcome error when inconclusive', async () => {
+                vi.useFakeTimers()
+                try {
+                    const s = setup(
+                        vi
+                            .fn()
+                            .mockRejectedValueOnce('503')
+                            .mockRejectedValue('503 service unavailable')
+                    )
+
+                    const pending = s.execute()
+                    const assertion = expect(pending).rejects.toMatchObject({
+                        name: 'UnknownExecutionOutcomeError',
+                        message: 'Execution outcome unknown for command cmd-1',
+                    })
+                    await vi.advanceTimersByTimeAsync(120_000)
+                    await assertion
+
+                    // Still signed: neither executed nor failed was written.
+                    expect(s.store.setTransactionStatus).not.toHaveBeenCalled()
+                    expect(emit).not.toHaveBeenCalled()
+                    expect(submissionCalls(s.postWithRetry)).toHaveLength(1)
+                } finally {
+                    vi.useRealTimers()
+                }
+            }, 20_000)
+
+            it('returns the result without emitting when the executed CAS loses to a concurrent executed write', async () => {
+                // Another writer already recorded the same outcome, so this
+                // is not a conflict: report success and leave the event to
+                // whoever actually made the transition.
+                const store = createStore(executedTransaction)
+                store.setTransactionStatus.mockResolvedValue(false)
+                const service = createService(
+                    store,
+                    {
+                        [SigningProvider.BITGO]: createDriver({
+                            getTransaction: vi.fn().mockResolvedValue({
+                                status: 'signed',
+                                signature: 'sig',
+                            }),
+                        }),
+                    },
+                    notifier,
+                    logger
+                )
+
+                await expect(
+                    service.execute(
+                        authContext.userId,
+                        walletWithProvider(SigningProvider.BITGO),
+                        signedWithExternal,
+                        executeParams,
+                        {
+                            postWithRetry: vi.fn().mockResolvedValue({
+                                updateId: 'external-update-1',
+                                completionOffset: 5,
+                            }),
+                            getWithRetry: ledgerEndReader(),
+                        } as unknown as LedgerClient,
+                        authContext,
+                        network
+                    )
+                ).resolves.toEqual({
+                    updateId: 'external-update-1',
+                    completionOffset: 5,
+                })
+
+                expect(emit).not.toHaveBeenCalled()
+            })
+
+            it('throws a status conflict when the executed CAS loses and the transaction moved elsewhere', async () => {
+                // Not executed, and not ours to overwrite: the caller must
+                // see that the transition did not happen.
+                const store = createStore({
+                    ...signedWithExternal,
+                    status: 'failed',
+                })
+                store.setTransactionStatus.mockResolvedValue(false)
+                const service = createService(
+                    store,
+                    {
+                        [SigningProvider.BITGO]: createDriver({
+                            getTransaction: vi.fn().mockResolvedValue({
+                                status: 'signed',
+                                signature: 'sig',
+                            }),
+                        }),
+                    },
+                    notifier,
+                    logger
+                )
+
+                await expect(
+                    service.execute(
+                        authContext.userId,
+                        walletWithProvider(SigningProvider.BITGO),
+                        signedWithExternal,
+                        executeParams,
+                        {
+                            postWithRetry: vi.fn().mockResolvedValue({
+                                updateId: 'external-update-1',
+                                completionOffset: 5,
+                            }),
+                            getWithRetry: ledgerEndReader(),
+                        } as unknown as LedgerClient,
+                        authContext,
+                        network
+                    )
+                ).rejects.toThrow(
+                    `Execution status conflict for transaction ${pendingTransaction.id}`
+                )
+
+                expect(emit).not.toHaveBeenCalled()
+            })
+
+            it('keeps a definite rejection definite when the failed CAS loses', async () => {
+                // A matched non-zero completion is a real rejection. A
+                // persistence conflict must not soften it into "unknown", or
+                // a consumer would show it as still pending.
+                const s = setup(
+                    vi
+                        .fn()
+                        .mockRejectedValueOnce('503')
+                        .mockResolvedValueOnce([
+                            completion({
+                                status: {
+                                    code: 7,
+                                    message: 'permission denied',
+                                },
+                                updateId: undefined,
+                            }),
+                        ])
+                )
+                s.store.setTransactionStatus.mockResolvedValue(false)
+
+                const error = await s.execute().then(
+                    () => {
+                        throw new Error('execute resolved unexpectedly')
+                    },
+                    (rejection: unknown) => rejection
+                )
+
+                expect((error as Error).name).toBe(
+                    'LedgerExecutionRejectedError'
+                )
+                expect((error as Error).name).not.toBe(
+                    'UnknownExecutionOutcomeError'
+                )
+                expect((error as Error).message).toContain(
+                    `Execution status conflict for transaction ${pendingTransaction.id}`
+                )
+                expect(emit).not.toHaveBeenCalled()
+            })
+
+            it('does not attribute another command\u2019s completion to this one', async () => {
+                vi.useFakeTimers()
+                try {
+                    const s = setup(
+                        vi
+                            .fn()
+                            .mockRejectedValueOnce('503')
+                            .mockResolvedValue([
+                                completion({ commandId: 'other-command' }),
+                            ])
+                    )
+
+                    const pending = s.execute()
+                    const assertion = expect(pending).rejects.toMatchObject({
+                        name: 'UnknownExecutionOutcomeError',
+                    })
+                    await vi.advanceTimersByTimeAsync(120_000)
+                    await assertion
+                    expect(s.store.setTransactionStatus).not.toHaveBeenCalled()
+                } finally {
+                    vi.useRealTimers()
+                }
+            }, 20_000)
         })
 
         describe('signAndExecute', () => {

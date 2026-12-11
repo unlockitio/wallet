@@ -316,7 +316,12 @@ export const dappController = (
                 ledgerUserId,
                 actAs,
                 synchronizerId,
-                params,
+                // `commandId` must be the one stored on the transaction below.
+                // Passing the raw `params` let `ledgerPrepareParams` mint its
+                // own id whenever the dApp omitted one, so the ledger command
+                // and the stored transaction disagreed and no completion could
+                // ever be matched back to it.
+                { ...params, commandId },
                 ledgerClient,
                 hashingSchemeVersion
             )

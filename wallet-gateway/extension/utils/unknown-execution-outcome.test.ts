@@ -128,6 +128,29 @@ afterEach(() => {
 })
 
 describe('unknown execution outcome signal', () => {
+    it('is the one definition shared with core-ledger-client, not a copy', async () => {
+        // This module re-exports the signal rather than redefining it. The
+        // assertion is here so a future local redefinition, or a rename on
+        // either side, fails instead of silently producing two signals that
+        // drift apart.
+        const core = await import('@canton-network/core-ledger-client')
+
+        expect(UNKNOWN_EXECUTION_OUTCOME_ERROR_NAME).toBe(
+            core.UNKNOWN_EXECUTION_OUTCOME_ERROR_NAME
+        )
+        expect(UNKNOWN_EXECUTION_OUTCOME_MESSAGE_PREFIX).toBe(
+            core.UNKNOWN_EXECUTION_OUTCOME_MESSAGE_PREFIX
+        )
+        expect(UnknownExecutionOutcomeError).toBe(
+            core.UnknownExecutionOutcomeError
+        )
+        // And the definite-rejection name the guard below must not treat as
+        // unknown is shared too.
+        expect(core.LEDGER_EXECUTION_REJECTED_ERROR_NAME).toBe(
+            'LedgerExecutionRejectedError'
+        )
+    })
+
     it('keeps the message the background already used', () => {
         expect(new UnknownExecutionOutcomeError('cmd-1').message).toBe(
             'Execution outcome unknown for command cmd-1'

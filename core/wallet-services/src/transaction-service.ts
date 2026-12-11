@@ -2,7 +2,17 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import type { Logger } from 'pino'
-import { LedgerClient, type Types } from '@canton-network/core-ledger-client'
+import {
+    captureLedgerEnd,
+    completionReaderFromLedgerClient,
+    resolveExecutionOutcome,
+    LedgerClient,
+    LedgerExecutionRejectedError,
+    UnknownExecutionOutcomeError,
+    NO_RETRY_OPTIONS,
+    type LedgerCompletionReader,
+    type Types,
+} from '@canton-network/core-ledger-client'
 import type {
     Store,
     Transaction,
@@ -47,6 +57,13 @@ import {
 import { keyLabelFromPublicKey } from '@canton-network/core-signing-securosys'
 
 export type SignAndExecuteResult = SignResult | ExecuteResult
+
+// The signed submission uses the shared NO_RETRY_OPTIONS: a single attempt, so
+// the default retry keys (SUBMISSION_ALREADY_IN_FLIGHT in particular) cannot
+// resubmit this already-signed payload before the real outcome is known, which
+// is exactly what the completion lookup exists to establish.
+// `LedgerExecutionRejectedError` is shared from core-ledger-client too, so the
+// extension and this service raise one error identity rather than two.
 
 function handleSigningError<T extends object>(result: SigningError | T): T {
     if ('error' in result) {
@@ -534,7 +551,14 @@ export class TransactionService {
             userId,
             partyIds: [partyId],
             synchronizerId,
-            params: transaction.payload as PrepareParams,
+            // The stored `commandId` wins: the payload is the dApp's original
+            // params, which may carry no command id at all, and letting
+            // `ledgerPrepareParams` mint a fresh one would submit under an id
+            // nothing else knows.
+            params: {
+                ...(transaction.payload as PrepareParams),
+                commandId,
+            },
             hashingSchemeVersion: this.hashingSchemeVersion,
         })
 
@@ -651,8 +675,22 @@ export class TransactionService {
 
         const signedBy = wallet.namespace
 
+        // Capture before submission: the ledger may accept the command before
+        // the HTTP call fails, and only an offset taken beforehand lets the
+        // completion lookup see that acceptance. Fails closed: without an
+        // offset there is no sound place to start reading, so nothing is
+        // submitted. The reader is the only ledger access the lookup gets, and
+        // it can neither submit nor sign.
+        const completionReader = completionReaderFromLedgerClient(ledgerClient)
+        const beginExclusive = await captureLedgerEnd(completionReader)
+
+        // The ledger's own response shape, kept (rather than the open
+        // `ExecuteResult`) so the executed event's payload stays type-checked
+        // against `TxChangedExecutedPayload`.
+        let result: Types['ExecuteSubmissionAndWaitResponse']
+        let reconciled = false
         try {
-            const result = await ledgerClient.postWithRetry(
+            result = await ledgerClient.postWithRetry(
                 '/v2/interactive-submission/executeAndWait',
                 {
                     userId,
@@ -679,69 +717,144 @@ export class TransactionService {
                         ],
                     },
                 } as Types['JsExecuteSubmissionAndWaitRequest'],
-                {
-                    retries: 20,
-                    delayMs: 3000,
-                    cantonErrorKeys: [
-                        'SEQUENCER_REQUEST_FAILED',
-                        'SEQUENCER_BACKPRESSURE',
-                        'SUBMISSION_ALREADY_IN_FLIGHT',
-                        'LOCAL_VERDICT_TIMEOUT',
-                        'NOT_SEQUENCED_TIMEOUT',
-                        'NO_VIEW_WITH_VALID_RECIPIENTS',
-                    ],
-                }
+                NO_RETRY_OPTIONS
             )
-
-            logDynamically(this.logger, 'Externally signed execution result', {
-                info: { transactionId: transaction.id },
-                debug: { result, transaction, executeParams, userId },
-            })
-
-            const executedTx = {
-                id: transaction.id,
-                commandId,
-                status: 'executed',
-                preparedTransaction: transaction.preparedTransaction,
-                preparedTransactionHash: transaction.preparedTransactionHash,
-                payload: result,
-                origin: transaction.origin ?? null,
-                ...(transaction.createdAt && {
-                    createdAt: transaction.createdAt,
-                }),
-                ...(transaction.signedAt && {
-                    signedAt: transaction.signedAt,
-                }),
-            } satisfies Transaction
-            await this.store.setTransactionStatus(transaction.id, 'executed', {
-                payload: result,
-            })
-            this.notifier.emit(
-                'txChanged',
-                executedTx satisfies TxChangedExecutedEvent
-            )
-
-            return result
         } catch (err) {
-            const failureReason = this.extractLedgerError(err)
-            this.logger.error(
-                { err: err, transactionId: transaction.id },
-                `Ledger rejected the submission`
+            // A transport failure, a 503 or a timeout does not mean the ledger
+            // rejected anything: acceptance may already have happened. Marking
+            // this failed here is what mislabelled accepted transactions, so
+            // the real outcome is read back from the ledger's completions.
+            this.logger.warn(
+                { err, transactionId: transaction.id },
+                'Submission outcome unknown; checking ledger completions'
             )
+            result = await this.reconcileExecution(
+                completionReader,
+                userId,
+                partyId,
+                transaction,
+                beginExclusive
+            )
+            reconciled = true
+        }
 
-            await this.store.setTransactionStatus(transaction.id, 'failed', {
-                failureReason: failureReason,
-            })
+        logDynamically(this.logger, 'Externally signed execution result', {
+            info: { transactionId: transaction.id, reconciled },
+            debug: { result, transaction, executeParams, userId },
+        })
 
-            this.notifier.emit(`txChanged`, {
+        const executedTx = {
+            id: transaction.id,
+            commandId,
+            status: 'executed',
+            preparedTransaction: transaction.preparedTransaction,
+            preparedTransactionHash: transaction.preparedTransactionHash,
+            payload: result,
+            origin: transaction.origin ?? null,
+            ...(transaction.createdAt && {
+                createdAt: transaction.createdAt,
+            }),
+            ...(transaction.signedAt && {
+                signedAt: transaction.signedAt,
+            }),
+        } satisfies Transaction
+        // Compare-and-set against the signed state the caller observed, so a
+        // concurrent writer that already resolved this transaction is not
+        // overwritten.
+        const updated = await this.store.setTransactionStatus(
+            transaction.id,
+            'executed',
+            { payload: result },
+            { expectedStatus: 'signed' }
+        )
+        if (!updated) {
+            const current = await this.store.getTransaction(transaction.id)
+            if (current?.status !== 'executed') {
+                throw new Error(
+                    `Execution status conflict for transaction ${transaction.id}`
+                )
+            }
+            return result
+        }
+        this.notifier.emit(
+            'txChanged',
+            executedTx satisfies TxChangedExecutedEvent
+        )
+
+        return result
+    }
+
+    /**
+     * Establishes the real outcome of a submission whose HTTP call failed, and
+     * persists what the ledger actually said.
+     *
+     * The bounded lookup itself lives in `@canton-network/core-ledger-client`
+     * and is given only the read-only completion reader, so it can neither
+     * resubmit the signed payload nor re-sign it. Deciding what to store, and
+     * never downgrading a definite outcome to unknown, stays here.
+     */
+    private async reconcileExecution(
+        completionReader: LedgerCompletionReader,
+        userId: UserId,
+        partyId: string,
+        transaction: Transaction,
+        beginExclusive: number
+    ): Promise<Types['ExecuteSubmissionAndWaitResponse']> {
+        const outcome = await resolveExecutionOutcome(
+            completionReader,
+            {
+                userId,
+                partyId,
+                commandId: transaction.commandId,
+                beginExclusive,
+            },
+            this.logger
+        )
+
+        if (outcome.kind === 'executed') {
+            return {
+                updateId: outcome.updateId,
+                completionOffset: outcome.completionOffset,
+            }
+        }
+
+        if (outcome.kind === 'rejected') {
+            const { failureReason } = outcome
+            this.logger.error(
+                { transactionId: transaction.id, failureReason },
+                'Ledger rejected the submission'
+            )
+            const updated = await this.store.setTransactionStatus(
+                transaction.id,
+                'failed',
+                { failureReason },
+                { expectedStatus: 'signed' }
+            )
+            // A matched non-zero status is a definite rejection, so a
+            // persistence conflict must not be reported as unknown.
+            if (!updated) {
+                throw new LedgerExecutionRejectedError(
+                    `Execution status conflict for transaction ${transaction.id}`
+                )
+            }
+            this.notifier.emit('txChanged', {
                 ...transaction,
                 status: 'failed',
             } satisfies TxChangedFailedEvent)
-
-            throw new Error(`Ledger rejected submission ${failureReason}`, {
-                cause: err,
-            })
+            throw new LedgerExecutionRejectedError(
+                `Ledger rejected submission ${failureReason}`
+            )
         }
+
+        // Neither accepted nor rejected: the transaction stays `signed`
+        // rather than being mislabelled failed. Today that state is
+        // effectively terminal — nothing re-runs this lookup, and
+        // `refreshTransaction` only polls the signing provider, not the
+        // ledger, so it cannot resolve it either. The transaction therefore
+        // remains `signed` until something outside this code looks. That is
+        // still strictly better than recording a false failure, but it is not
+        // self-healing, and the caller must not present it as a failure.
+        throw new UnknownExecutionOutcomeError(transaction.commandId)
     }
 
     private extractLedgerError(error: unknown): string {

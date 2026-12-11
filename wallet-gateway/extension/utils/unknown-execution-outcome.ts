@@ -15,39 +15,33 @@
  * by `name` rather than by class identity.
  */
 
-/** Signal carried across the background/UI boundary by the error's `name`. */
-export const UNKNOWN_EXECUTION_OUTCOME_ERROR_NAME =
-    'UnknownExecutionOutcomeError'
-
 /**
- * Stable prefix of the error message.
+ * The signal itself is defined once, in `@canton-network/core-ledger-client`
+ * beside the completion lookup that raises it, and re-exported here so this
+ * module stays the extension's single import point for it. Only the
+ * name-based guard below is extension-specific: it is what the UI calls after
+ * the boundary has discarded class identity.
  *
- * Defence in depth, not a path in use today. On the extension's own RPC path
- * the name always survives: `ExtensionTransport` returns the background's
- * promise directly and never produces an `{ error }` response, so the
- * generated client's `'RPC error: ' + code + ' - ' + message` re-wrap — which
- * would keep the message but discard the name — is unreachable here. The
- * prefix is kept so a future transport that does re-wrap, or a context that
- * loses the name some other way, still carries the signal, and matching it in
- * one place keeps that concern out of the call sites.
+ * The message prefix is defence in depth, not a path in use today. On the
+ * extension's own RPC path the name always survives: `ExtensionTransport`
+ * returns the background's promise directly and never produces an `{ error }`
+ * response, so the generated client's `'RPC error: ' + code + ' - ' + message`
+ * re-wrap — which would keep the message but discard the name — is
+ * unreachable here. The prefix is kept so a future transport that does
+ * re-wrap, or a context that loses the name some other way, still carries the
+ * signal, and matching it in one place keeps that concern out of the call
+ * sites.
  */
-export const UNKNOWN_EXECUTION_OUTCOME_MESSAGE_PREFIX =
-    'Execution outcome unknown for command'
+export {
+    UnknownExecutionOutcomeError,
+    UNKNOWN_EXECUTION_OUTCOME_ERROR_NAME,
+    UNKNOWN_EXECUTION_OUTCOME_MESSAGE_PREFIX,
+} from '@canton-network/core-ledger-client'
 
-/**
- * A command whose execution outcome could not be established.
- *
- * The transaction is signed and may or may not have reached the ledger, so it
- * is never a failure and never a success. The message is unchanged from the
- * plain `Error` this replaced, so existing message assertions still hold.
- */
-export class UnknownExecutionOutcomeError extends Error {
-    public override readonly name = UNKNOWN_EXECUTION_OUTCOME_ERROR_NAME
-
-    constructor(commandId: string) {
-        super(`${UNKNOWN_EXECUTION_OUTCOME_MESSAGE_PREFIX} ${commandId}`)
-    }
-}
+import {
+    UNKNOWN_EXECUTION_OUTCOME_ERROR_NAME,
+    UNKNOWN_EXECUTION_OUTCOME_MESSAGE_PREFIX,
+} from '@canton-network/core-ledger-client'
 
 /**
  * Whether a value received from the background carries the unknown-outcome

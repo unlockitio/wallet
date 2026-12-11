@@ -1,7 +1,16 @@
 // Copyright (c) 2025-2026 Digital Asset (Switzerland) GmbH and/or its affiliates. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-import type { LedgerClient, Types } from '@canton-network/core-ledger-client'
+import {
+    captureLedgerEnd,
+    completionReaderFromLedgerClient,
+    resolveExecutionOutcome,
+    LedgerExecutionRejectedError,
+    NO_RETRY_OPTIONS,
+    type LedgerClient,
+    type LedgerCompletionReader,
+    type Types,
+} from '@canton-network/core-ledger-client'
 import {
     isRpcError,
     SigningProvider,
@@ -23,47 +32,6 @@ import type {
 // Relative, not the `@/` alias: the vitest config declares no alias, so the
 // unit tests for this file could not resolve an aliased import.
 import { UnknownExecutionOutcomeError } from '../../../utils/unknown-execution-outcome.js'
-
-/**
- * A single attempt, so no call that may already have reached the ledger is
- * repeated: `retries: 1` is one attempt in `retryable`, and an empty
- * `cantonErrorKeys` list is only consulted when another attempt remains.
- */
-const NO_RETRY_OPTIONS = {
-    retries: 1,
-    delayMs: 0,
-    cantonErrorKeys: [],
-}
-
-/** Pause between empty completion pages, so the deadline bounds the lookup. */
-const COMPLETION_POLL_DELAY_MS = 5_000
-
-/**
- * Cap for one completions page. The server's own idle timeout is 10s, and a
- * 503 was observed taking 20.6s, which alone consumed a third of the budget.
- * 25s leaves room for that slow-but-answering case while still guaranteeing at
- * least two attempts inside the deadline when a page hangs outright.
- */
-const COMPLETION_PAGE_TIMEOUT_MS = 25_000
-
-/** Resolves after `ms`, or rejects as soon as `signal` aborts. */
-function abortableDelay(ms: number, signal: AbortSignal): Promise<void> {
-    return new Promise((resolve, reject) => {
-        if (signal.aborted) {
-            reject(signal.reason)
-            return
-        }
-        const timer = setTimeout(() => {
-            signal.removeEventListener('abort', onAbort)
-            resolve()
-        }, ms)
-        function onAbort() {
-            clearTimeout(timer)
-            reject(signal.reason)
-        }
-        signal.addEventListener('abort', onAbort, { once: true })
-    })
-}
 
 export class TransactionService {
     constructor(
@@ -242,16 +210,10 @@ export class TransactionService {
         )
 
         // Capture before submission: acceptance may precede the HTTP error.
-        const { offset } = await ledgerClient.getWithRetry(
-            '/v2/state/ledger-end'
-        )
-        if (
-            offset === undefined ||
-            !Number.isSafeInteger(offset) ||
-            offset < 0
-        ) {
-            throw new Error('Cannot capture ledger end before execution')
-        }
+        // The reader is the only ledger access the lookup gets, and it cannot
+        // submit or sign.
+        const completionReader = completionReaderFromLedgerClient(ledgerClient)
+        const offset = await captureLedgerEnd(completionReader)
 
         let result: ExecuteResult
         try {
@@ -298,7 +260,7 @@ export class TransactionService {
                 'Submission outcome unknown; checking ledger completions'
             )
             result = await this.reconcileExecution(
-                ledgerClient,
+                completionReader,
                 userId,
                 partyId,
                 transaction,
@@ -329,140 +291,57 @@ export class TransactionService {
         return result
     }
 
+    /**
+     * Establishes the real outcome through the shared read-only lookup and
+     * persists what the ledger actually said.
+     *
+     * The lookup itself lives in `@canton-network/core-ledger-client` and is
+     * given only the completion reader, so it can neither resubmit the signed
+     * payload nor re-sign it. Deciding what to store, and never downgrading a
+     * definite outcome to unknown, stays here with the store.
+     */
     private async reconcileExecution(
-        ledgerClient: LedgerClient,
+        completionReader: LedgerCompletionReader,
         userId: string,
         partyId: string,
         transaction: Transaction,
         beginExclusive: number
     ): Promise<ExecuteResult> {
-        // Observed acceptance was ~11.5s after the HTTP timeout, so 60s leaves
-        // roughly five times that margin while keeping the caller's wait short.
-        // The iteration cap only limits work; the deadline bounds the wait.
-        const controller = new AbortController()
-        const signal = AbortSignal.any([
-            AbortSignal.timeout(60_000),
-            controller.signal,
-        ])
-        // A definite outcome, including a failure to persist one, must never be
-        // reported as unknown, so it escapes the inconclusive handler below.
-        let definiteOutcome = false
-        try {
-            for (let attempt = 0; attempt < 16; attempt++) {
-                signal.throwIfAborted()
-                let sawCompletion = false
-                let responses
-                // One page's own cap, so a hung read cannot eat the deadline.
-                const pageSignal = AbortSignal.any([
-                    signal,
-                    AbortSignal.timeout(COMPLETION_PAGE_TIMEOUT_MS),
-                ])
-                try {
-                    responses = await ledgerClient.postWithRetry(
-                        '/v2/commands/completions',
-                        { userId, parties: [partyId], beginExclusive },
-                        NO_RETRY_OPTIONS,
-                        {
-                            query: {
-                                limit: '100',
-                                stream_idle_timeout_ms: '10000',
-                            },
-                        },
-                        { signal: pageSignal }
-                    )
-                } catch (pageError: unknown) {
-                    // A failed read (503, timeout, raw string) says nothing
-                    // about the submission, so retry the same offset until the
-                    // deadline or the cap. Only the deadline or the caller ends
-                    // the loop, and that is rethrown by throwIfAborted below.
-                    signal.throwIfAborted()
-                    this.logger.warn(
-                        {
-                            commandId: transaction.commandId,
-                            attempt: attempt + 1,
-                            error:
-                                pageError instanceof Error
-                                    ? pageError.message
-                                    : String(pageError),
-                        },
-                        'Completion page read failed; retrying'
-                    )
-                    await abortableDelay(COMPLETION_POLL_DELAY_MS, signal)
-                    continue
-                }
-                signal.throwIfAborted()
-                for (const response of responses) {
-                    const wrapped = response.completionResponse
-                    if (!wrapped || !('Completion' in wrapped)) continue
-                    const completion = wrapped.Completion.value
-                    sawCompletion = true
-                    if (Number.isSafeInteger(completion.offset)) {
-                        beginExclusive = Math.max(
-                            beginExclusive,
-                            completion.offset
-                        )
-                    }
-                    if (
-                        completion.userId !== userId ||
-                        !completion.actAs.includes(partyId) ||
-                        completion.commandId !== transaction.commandId
-                    )
-                        continue
-                    const code = completion.status?.code
-                    if (code !== undefined && code !== 0) {
-                        const failureReason =
-                            completion.status?.message ||
-                            `Ledger rejected command ${transaction.commandId} (code ${code})`
-                        definiteOutcome = true
-                        const updated = await this.store.setTransactionStatus(
-                            transaction.id,
-                            'failed',
-                            { failureReason },
-                            { expectedStatus: 'signed' }
-                        )
-                        // A matched non-zero status is a definite rejection, so
-                        // persistence problems must not be reported as unknown.
-                        if (!updated) {
-                            throw new LedgerExecutionRejectedError(
-                                `Execution status conflict for transaction ${transaction.id}`
-                            )
-                        }
-                        throw new LedgerExecutionRejectedError(failureReason)
-                    }
-                    if (code === 0 && completion.updateId) {
-                        return {
-                            updateId: completion.updateId,
-                            completionOffset: completion.offset,
-                        }
-                    }
-                }
-                // Nothing arrived: wait before re-reading, cancellable by the
-                // deadline, so the cap cannot burn through instant replies.
-                if (!sawCompletion) {
-                    await abortableDelay(COMPLETION_POLL_DELAY_MS, signal)
-                }
+        const outcome = await resolveExecutionOutcome(
+            completionReader,
+            {
+                userId,
+                partyId,
+                commandId: transaction.commandId,
+                beginExclusive,
+            },
+            this.logger
+        )
+
+        if (outcome.kind === 'executed') {
+            return {
+                updateId: outcome.updateId,
+                completionOffset: outcome.completionOffset,
             }
-        } catch (error: unknown) {
-            if (definiteOutcome) throw error
-            // Keep the cause: the message is the only clue to why the lookup
-            // ended. Ledger errors carry no wallet secrets or key material.
-            this.logger.warn(
-                {
-                    commandId: transaction.commandId,
-                    error:
-                        error instanceof Error ? error.message : String(error),
-                },
-                'Completion lookup inconclusive'
-            )
-        } finally {
-            // Cancel on iteration exhaustion as well as on the genuine deadline.
-            controller.abort()
         }
+
+        if (outcome.kind === 'rejected') {
+            const updated = await this.store.setTransactionStatus(
+                transaction.id,
+                'failed',
+                { failureReason: outcome.failureReason },
+                { expectedStatus: 'signed' }
+            )
+            // A matched non-zero status is a definite rejection, so
+            // persistence problems must not be reported as unknown.
+            if (!updated) {
+                throw new LedgerExecutionRejectedError(
+                    `Execution status conflict for transaction ${transaction.id}`
+                )
+            }
+            throw new LedgerExecutionRejectedError(outcome.failureReason)
+        }
+
         throw new UnknownExecutionOutcomeError(transaction.commandId)
     }
-}
-
-/** A definite ledger outcome or persistence conflict, never an unknown one. */
-class LedgerExecutionRejectedError extends Error {
-    public override readonly name = 'LedgerExecutionRejectedError'
 }
