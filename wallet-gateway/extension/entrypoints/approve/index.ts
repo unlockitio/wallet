@@ -29,6 +29,10 @@ import {
     transactionDetailDisabled,
     type StatusBannerTone,
 } from './status-message.js'
+import {
+    executionFailureHandling,
+    unknownOutcomeNoticeAfterRefresh,
+} from './execution-failure.js'
 import '@/utils/legacy-frontend'
 
 @customElement('user-ui-approve')
@@ -296,8 +300,21 @@ export class ApproveUi extends BaseElement {
                 error,
                 transactionId: this.transactionId,
             })
-            handleErrorToast(error, { message: 'Error executing activity' })
-            await this.updateState()
+            if (executionFailureHandling(error) === 'unknown_outcome') {
+                // The transaction is signed and may already be on the ledger,
+                // so no failure is claimed: refresh first, then state the
+                // unconfirmed outcome as a warning unless the refreshed
+                // status now answers it.
+                await this.updateState()
+                const notice = unknownOutcomeNoticeAfterRefresh(this.status)
+                if (notice) {
+                    this.errorMessage = notice.message
+                    this.errorTone = notice.tone
+                }
+            } else {
+                handleErrorToast(error, { message: 'Error executing activity' })
+                await this.updateState()
+            }
         } finally {
             this.isApproving = false
         }

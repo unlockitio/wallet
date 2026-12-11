@@ -20,6 +20,9 @@ import type {
     SignParams,
     SignResultSigned,
 } from './rpc-gen/typings.js'
+// Relative, not the `@/` alias: the vitest config declares no alias, so the
+// unit tests for this file could not resolve an aliased import.
+import { UnknownExecutionOutcomeError } from '../../../utils/unknown-execution-outcome.js'
 
 /**
  * A single attempt, so no call that may already have reached the ledger is
@@ -455,9 +458,7 @@ export class TransactionService {
             // Cancel on iteration exhaustion as well as on the genuine deadline.
             controller.abort()
         }
-        throw new Error(
-            `Execution outcome unknown for command ${transaction.commandId}`
-        )
+        throw new UnknownExecutionOutcomeError(transaction.commandId)
     }
 }
 

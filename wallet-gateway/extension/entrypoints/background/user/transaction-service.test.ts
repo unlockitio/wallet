@@ -15,6 +15,7 @@ import type {
 import type { Logger } from 'pino'
 import { TransactionService } from './transaction-service.js'
 import type { ExecuteParams } from './rpc-gen/typings.js'
+import { UNKNOWN_EXECUTION_OUTCOME_ERROR_NAME } from '../../../utils/unknown-execution-outcome.js'
 
 const USER_ID = 'user-1'
 
@@ -395,6 +396,35 @@ describe('TransactionService.execute completion recovery', () => {
         )
     })
 
+    it('does not give a definite rejection the unknown-outcome name', async () => {
+        // A real failure must not borrow the unknown-outcome signal, or the
+        // UI would soften it into "signed, outcome not confirmed yet".
+        const s = setup()
+        s.postWithRetry
+            .mockRejectedValueOnce(new Error('503'))
+            .mockResolvedValueOnce([
+                completion({
+                    status: { code: 7, message: 'permission denied' },
+                    updateId: undefined,
+                }),
+            ])
+        const error = await s.execute().then(
+            () => {
+                throw new Error('execute resolved unexpectedly')
+            },
+            (rejection: unknown) => rejection
+        )
+
+        expect(error).toBeInstanceOf(Error)
+        expect((error as Error).name).toBe('LedgerExecutionRejectedError')
+        expect((error as Error).name).not.toBe(
+            UNKNOWN_EXECUTION_OUTCOME_ERROR_NAME
+        )
+        expect((error as Error).message).not.toContain(
+            'Execution outcome unknown'
+        )
+    })
+
     it.each([
         { userId: 'other-user' },
         { actAs: ['other-party'] },
@@ -501,9 +531,13 @@ describe('TransactionService.execute completion recovery', () => {
             const s = setup()
             s.postWithRetry.mockRejectedValue('503 service unavailable')
             const pending = s.execute()
-            const assertion = expect(pending).rejects.toThrow(
-                'Execution outcome unknown for command cmd-1'
-            )
+            // The name, not only the message: it is what the UI branches on
+            // after the background/UI boundary rebuilds the error, so a throw
+            // site that lost the dedicated class must fail here.
+            const assertion = expect(pending).rejects.toMatchObject({
+                name: UNKNOWN_EXECUTION_OUTCOME_ERROR_NAME,
+                message: 'Execution outcome unknown for command cmd-1',
+            })
             await vi.advanceTimersByTimeAsync(120_000)
             await assertion
             const pages = s.postWithRetry.mock.calls.filter(
@@ -608,9 +642,10 @@ describe('TransactionService.execute completion recovery', () => {
         s.postWithRetry
             .mockRejectedValueOnce('503')
             .mockResolvedValue([completion({ commandId: 'other-command' })])
-        await expect(s.execute()).rejects.toThrow(
-            'Execution outcome unknown for command cmd-1'
-        )
+        await expect(s.execute()).rejects.toMatchObject({
+            name: UNKNOWN_EXECUTION_OUTCOME_ERROR_NAME,
+            message: 'Execution outcome unknown for command cmd-1',
+        })
         expect(s.postWithRetry).toHaveBeenCalledTimes(17)
         expect(s.postWithRetry.mock.calls[1]?.[4].signal.aborted).toBe(true)
         expect(s.store.setTransactionStatus).not.toHaveBeenCalled()
