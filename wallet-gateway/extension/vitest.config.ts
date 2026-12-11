@@ -6,11 +6,19 @@ import { defineConfig, defineProject } from 'vitest/config'
 export default defineConfig({
     test: {
         coverage: {
-            include: ['entrypoints/**/*.ts'],
+            // The utils tree is large and mostly untested; only the mode
+            // files this package tests are measured, so the number reflects
+            // them rather than being diluted. entrypoints stays as it was.
+            include: [
+                'entrypoints/**/*.ts',
+                'utils/mode-transition.ts',
+                'utils/popup-mode-transition.ts',
+            ],
             exclude: [
                 'entrypoints/**/*.test.ts',
                 'entrypoints/**/*.d.ts',
                 'entrypoints/**/rpc-gen/**',
+                'utils/**/*.test.ts',
             ],
             provider: 'v8',
             reporter: ['text', 'html', 'lcov', 'json-summary'],
@@ -26,7 +34,7 @@ export default defineConfig({
                 test: {
                     name: 'node',
                     environment: 'node',
-                    include: ['entrypoints/**/*.test.ts'],
+                    include: ['entrypoints/**/*.test.ts', 'utils/**/*.test.ts'],
                 },
             }),
         ],

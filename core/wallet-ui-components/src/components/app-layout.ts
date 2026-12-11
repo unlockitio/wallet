@@ -15,8 +15,10 @@ export class AppLayout extends BaseElement {
     @property({ type: Boolean }) networkConnected = false
     @property({ type: String }) currentPage = ''
     @property({ type: String }) dappApiUrl = ''
-    /** Forwarded to the header; empty means no Chat menu item. */
+    /** Forwarded to the header; empty means no mode control. */
     @property({ type: String }) chatHref = ''
+    /** Forwarded to the header; set by the chat surface to switch back. */
+    @property({ type: String }) walletHref = ''
 
     static styles = [
         BaseElement.styles,
@@ -69,6 +71,7 @@ export class AppLayout extends BaseElement {
                 .currentPage=${this.currentPage}
                 .dappApiUrl=${this.dappApiUrl}
                 .chatHref=${this.chatHref}
+                .walletHref=${this.walletHref}
             ></app-header>
             <div class="container" id="mainContent">
                 <slot></slot>

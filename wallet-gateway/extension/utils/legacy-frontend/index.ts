@@ -29,6 +29,33 @@ import '@/utils/legacy-frontend/listeners'
 import { detectCurrentOrigin } from '@/utils/legacy-frontend/listeners'
 import { fetchDappApiUrl, showToast } from '@/utils/legacy-frontend/utils'
 import { createProxyService } from '@webext-core/proxy-service'
+import { consumeModeArrival, focusModeHeading } from '@/utils/mode-transition'
+import type { ModeSwitchEvent } from '@canton-network/core-wallet-ui-components'
+import {
+    enterPopupMode,
+    isActionPopup,
+    leavePopupMode,
+} from '@/utils/popup-mode-transition'
+
+/**
+ * The authenticated wallet landing page, and the mode control's destination
+ * when returning from chat. This is where login lands, so returning here
+ * never bounces through a document that redirects somewhere else.
+ */
+const WALLET_MODE_ROUTE = DEFAULT_PAGE_REDIRECT
+
+/**
+ * Surfaces that show no mode control. Approval and signing are decisions
+ * about a single request, and login, 404 and the OAuth callback have no mode
+ * to leave. Keeping the list explicit means a new route must opt in.
+ */
+const MODE_SWITCH_EXCLUDED_ROUTES: readonly AllowedRoute[] = [
+    '/approve',
+    '/sign-message',
+    '/login',
+    '/callback',
+    '/404',
+]
 
 const globalPageResetStyle = document.createElement('style')
 globalPageResetStyle.textContent = `
@@ -40,6 +67,39 @@ globalPageResetStyle.textContent = `
     }
 `
 document.head.appendChild(globalPageResetStyle)
+
+/**
+ * The arriving page's main heading, for focus after a deliberate switch.
+ *
+ * Pages are slotted into this host and render their own shadow roots, so the
+ * heading is not reachable with a single document query. The search is a
+ * bounded walk: the slotted elements, then one shadow root each.
+ */
+function findModeHeading(host: Element): HTMLElement | null {
+    const selector = '[data-mode-heading], h1'
+    const seen = new Set<Element>()
+
+    const roots: (Document | ShadowRoot | Element)[] = [document]
+    for (let i = 0; i < roots.length && i < 50; i += 1) {
+        const root = roots[i]
+        if (!root) break
+        const direct = root.querySelector<HTMLElement>(selector)
+        if (direct) return direct
+
+        const candidates =
+            root === document
+                ? Array.from(host.children)
+                : Array.from((root as Element | ShadowRoot).children ?? [])
+        for (const child of candidates) {
+            if (seen.has(child)) continue
+            seen.add(child)
+            if (child.shadowRoot) roots.push(child.shadowRoot)
+            roots.push(child)
+        }
+    }
+
+    return null
+}
 
 export const redirectToIntendedOrDefault = async (): Promise<void> => {
     const currentOrigin = await detectCurrentOrigin()
@@ -58,6 +118,10 @@ export class UserApp extends LitElement {
 
     // Add a state variable to hold the resolved networkId
     @state() accessor networkId: string | null = null
+
+    /** The arrival animation runs at most once per document. */
+    private modeEntryApplied = false
+    private popupSwitchPending = false
 
     static override styles = css`
         .loading {
@@ -154,9 +218,70 @@ export class UserApp extends LitElement {
         }
     }
 
+    /**
+     * Where the visible mode control goes from this page, if anywhere.
+     *
+     * The chat page returns to the wallet; ordinary wallet pages go to chat.
+     * Approval and signing keep no mode control: those surfaces exist to
+     * decide one request, and leaving mid-decision is not a mode change.
+     * Login and the error pages have no mode to switch either.
+     */
+    private get modeDestinations(): { chatHref: string; walletHref: string } {
+        const route = getCurrentRoute(window.location.pathname)
+        const none = { chatHref: '', walletHref: '' }
+
+        if (route === null) return none
+        if (MODE_SWITCH_EXCLUDED_ROUTES.includes(route)) return none
+
+        if (route === '/chat') {
+            // Back to the authenticated landing page, which is where login
+            // lands too, not to the popup document that may redirect away.
+            return { chatHref: '', walletHref: toRelHref(WALLET_MODE_ROUTE) }
+        }
+
+        return { chatHref: toRelHref('/chat'), walletHref: '' }
+    }
+
+    /**
+     * Move focus into the arriving mode once the page behind the session
+     * gate is actually in the document.
+     *
+     * The browser owns the animation, so nothing is animated here. Focus
+     * moves only when this document was entered by a deliberate switch, and
+     * only once. A reload, a direct visit, or any other navigation leaves
+     * focus alone. This is independent of the motion preference: reduced
+     * motion removes the movement, not the focus move.
+     */
+    protected override updated(changed: Map<string, unknown>) {
+        if (!changed.has('showPage') || !this.showPage) return
+        if (this.modeEntryApplied) return
+
+        this.modeEntryApplied = true
+        const deliberate = isActionPopup()
+            ? enterPopupMode()
+            : consumeModeArrival()
+        if (!deliberate) return
+
+        void this.updateComplete.then(() => {
+            focusModeHeading(findModeHeading(this))
+        })
+    }
+
+    /** Native snapshots abort when Chrome resizes an action popup. */
+    private handleModeSwitch(event: ModeSwitchEvent) {
+        if (!isActionPopup()) return
+        event.preventDefault()
+        if (this.popupSwitchPending) return
+        this.popupSwitchPending = true
+        leavePopupMode(event.href, event.direction, (href) => {
+            window.location.href = href
+        })
+    }
+
     protected override render() {
         // Read the resolved string directly from state
         const networkName = this.networkId || 'No network connected'
+        const { chatHref, walletHref } = this.modeDestinations
 
         return html`
             <app-layout
@@ -164,9 +289,11 @@ export class UserApp extends LitElement {
                 .networkName=${networkName}
                 .networkConnected=${this.networkConnected}
                 .dappApiUrl=${this.dappApiUrl}
-                .chatHref=${toRelHref('/chat')}
+                .chatHref=${chatHref}
+                .walletHref=${walletHref}
                 @logout=${this.handleLogout}
                 @copy-dapp-api-url=${this.handleCopyDappApiUrl}
+                @mode-switch=${this.handleModeSwitch}
             >
                 <user-ui-auth-redirect
                     @auth-settled=${this.handleAuthSettled}

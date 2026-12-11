@@ -52,6 +52,22 @@ export class UserUiChat extends BaseElement {
                 gap: var(--wg-space-3);
             }
 
+            /*
+             * A real heading, so the page has a proper document outline and
+             * the arrival focus target is not a paragraph with a label.
+             */
+            .mode-heading {
+                margin: 0;
+                font-size: var(--wg-font-size-md);
+                font-weight: var(--wg-font-weight-semibold);
+                color: var(--wg-text);
+            }
+
+            .mode-heading:focus-visible {
+                outline: 2px solid var(--wg-accent);
+                outline-offset: 2px;
+            }
+
             .intro {
                 margin: 0;
                 color: var(--wg-text-secondary);
@@ -253,6 +269,13 @@ export class UserUiChat extends BaseElement {
     protected render() {
         return html`
             <div class="chat">
+                <h1
+                    class="mode-heading"
+                    data-mode-heading
+                    data-testid="chat-heading"
+                >
+                    Chat
+                </h1>
                 <p class="intro">
                     Ask about this wallet: balances, holdings, transaction
                     history, offers, and anything waiting for you.

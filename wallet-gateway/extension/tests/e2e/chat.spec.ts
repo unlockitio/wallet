@@ -81,6 +81,106 @@ async function openChat(page: Page, extensionId: string) {
     await expect(page.getByTestId('chat-input')).toBeVisible()
 }
 
+/**
+ * Record each document's reveal, so a test can ask whether the browser ran a
+ * cross-document view transition into it and with which direction type.
+ *
+ * Installed for every document of the context, and the result is kept in
+ * sessionStorage so it survives the navigation that produced it.
+ */
+async function observeTransitions(page: Page) {
+    await page.addInitScript(() => {
+        window.addEventListener('pagereveal', (event: Event) => {
+            const reveal = event as Event & {
+                viewTransition?: {
+                    types?: Iterable<string>
+                    ready?: Promise<void>
+                } | null
+            }
+            const transition = reveal.viewTransition
+            const write = (animations: string[], animated: boolean) => {
+                try {
+                    sessionStorage.setItem(
+                        'e2e-mode-reveal',
+                        JSON.stringify({
+                            path: location.pathname,
+                            transition: transition != null,
+                            // The direction comes from the document's own
+                            // data-mode attribute, which the CSS selects on.
+                            mode:
+                                document.documentElement.dataset.mode ?? 'none',
+                            animated,
+                            animations,
+                        })
+                    )
+                } catch {
+                    /* observation only */
+                }
+            }
+
+            write([], false)
+            if (!transition) return
+
+            // Once the snapshots exist, record which keyframes are actually
+            // running on the ::view-transition pseudo-elements. A skipped
+            // transition leaves none, which is how the test tells the
+            // difference between "started" and "animated".
+            void transition.ready
+                ?.then(() => {
+                    const names: string[] = []
+                    for (const animation of document.getAnimations()) {
+                        const effect = animation.effect as KeyframeEffect | null
+                        const pseudo = effect?.pseudoElement ?? ''
+                        if (!pseudo.includes('view-transition')) continue
+                        const named = animation as Animation & {
+                            animationName?: string
+                        }
+                        names.push(named.animationName ?? 'unnamed')
+                    }
+                    write(names, names.length > 0)
+                })
+                .catch(() => {
+                    // A skipped transition rejects `ready`; that is the
+                    // expected outcome for a same-mode navigation.
+                    write([], false)
+                })
+        })
+    })
+}
+
+interface RevealRecord {
+    path: string
+    transition: boolean
+    mode: string
+    animated: boolean
+    animations: string[]
+}
+
+/**
+ * Collect page errors, so a test can prove the browser reported no aborted
+ * view transition. Returns a live array that fills as the page runs.
+ */
+function collectPageErrors(page: Page): string[] {
+    const errors: string[] = []
+    page.on('pageerror', (error) => errors.push(error.message))
+    return errors
+}
+
+/** The reveal recorded for the document currently loaded. */
+async function readTransition(page: Page): Promise<RevealRecord | null> {
+    // Let the deferred types re-read above land first.
+    await page.waitForTimeout(50)
+    return page.evaluate(() => {
+        try {
+            const raw = sessionStorage.getItem('e2e-mode-reveal')
+            sessionStorage.removeItem('e2e-mode-reveal')
+            return raw ? (JSON.parse(raw) as RevealRecord) : null
+        } catch {
+            return null
+        }
+    })
+}
+
 async function ask(page: Page, text: string) {
     await page.getByTestId('chat-input').fill(text)
     await page.getByTestId('chat-send').click()
@@ -744,7 +844,7 @@ test.describe('chat page', () => {
         expect(calls).toBe(1)
     })
 
-    test('reaches the chat page from the header menu', async ({
+    test('reaches the chat page from the visible header mode control', async ({
         extensionPage,
         extensionId,
     }) => {
@@ -756,10 +856,457 @@ test.describe('chat page', () => {
         await expect(page).toHaveURL(/parties\.html/)
 
         // The header lives in nested shadow roots; Playwright pierces them.
-        await page.locator('.page-trigger').click()
-        await page.getByTestId('menu-chat').click()
+        const control = page.getByTestId('mode-switch')
+        // Visible without opening any menu, and it names where it goes.
+        await expect(control).toBeVisible()
+        await expect(control).toHaveAttribute(
+            'aria-label',
+            'Wallet → Chat, switch to Chat mode'
+        )
+        await control.click()
 
         await expect(page).toHaveURL(/chat\.html/)
         await expect(page.getByTestId('chat-input')).toBeVisible()
+    })
+
+    test('offers no Chat entry in the header menu', async ({
+        extensionPage,
+        extensionId,
+    }) => {
+        const page = extensionPage
+        const extension = new ExtensionPage(page, extensionId)
+        await extension.loginWithLocalOAuth()
+
+        await page.locator('.page-trigger').click()
+        await expect(page.getByTestId('menu-chat')).toHaveCount(0)
+        await expect(
+            page.locator('.dropdown').getByText('Chat', { exact: true })
+        ).toHaveCount(0)
+    })
+
+    test('returns from chat to the authenticated wallet landing page', async ({
+        extensionPage,
+        extensionId,
+    }) => {
+        const page = extensionPage
+        const extension = new ExtensionPage(page, extensionId)
+        await extension.loginWithLocalOAuth()
+        await page.getByTestId('mode-switch').click()
+        await expect(page).toHaveURL(/chat\.html/)
+
+        await observeTransitions(page)
+        const back = page.getByTestId('mode-switch')
+        // The accessible name contains the visible text.
+        const label = await back.getAttribute('aria-label')
+        expect(label).toContain('Chat → Wallet')
+        expect(label).toContain('switch to Wallet mode')
+        await back.click()
+
+        // The landing page, not the popup document, which may redirect away.
+        await expect(page).toHaveURL(/parties\.html/)
+        await expect(
+            page.getByRole('heading', { name: 'Parties' })
+        ).toBeVisible()
+
+        // The return animates the opposite way, and focus lands on the
+        // arriving wallet page's heading.
+        const reveal = await readTransition(page)
+        expect(reveal?.transition).toBe(true)
+        expect(reveal?.mode).toBe('wallet')
+        await expect(
+            page.getByRole('heading', { name: 'Parties' })
+        ).toBeFocused()
+    })
+
+    test('runs a cross-document transition and focuses the arriving heading', async ({
+        extensionPage,
+        extensionId,
+    }) => {
+        const page = extensionPage
+        const extension = new ExtensionPage(page, extensionId)
+        await extension.loginWithLocalOAuth()
+        await observeTransitions(page)
+
+        await page.getByTestId('mode-switch').click()
+        await expect(page.getByTestId('chat-input')).toBeVisible()
+
+        // The browser captured the outgoing page and animated it out while
+        // the new one arrived: the old view visibly leaves.
+        const reveal = await readTransition(page)
+        expect(reveal?.transition).toBe(true)
+        expect(reveal?.mode).toBe('chat')
+
+        // Focus lands in the new mode, not at the top of a fresh document.
+        await expect(page.getByTestId('chat-heading')).toBeFocused()
+    })
+
+    test('runs no transition on direct entry to chat', async ({
+        extensionPage,
+        extensionId,
+    }) => {
+        const page = extensionPage
+        await observeTransitions(page)
+        await openChat(page, extensionId)
+
+        const reveal = await readTransition(page)
+        expect(reveal?.transition ?? false).toBe(false)
+        // Nothing to return to, so focus is left alone.
+        await expect(page.getByTestId('chat-heading')).not.toBeFocused()
+    })
+
+    test('does not steal focus on reload', async ({
+        extensionPage,
+        extensionId,
+    }) => {
+        const page = extensionPage
+        const extension = new ExtensionPage(page, extensionId)
+        await extension.loginWithLocalOAuth()
+
+        await page.getByTestId('mode-switch').click()
+        await expect(page.getByTestId('chat-heading')).toBeFocused()
+
+        // A reload is not a deliberate switch, so it must not move focus
+        // again, even though the browser may still run a transition.
+        await page.reload()
+        await expect(page.getByTestId('chat-input')).toBeVisible()
+        await expect(page.getByTestId('chat-heading')).not.toBeFocused()
+    })
+
+    test('switches again after a back navigation', async ({
+        extensionPage,
+        extensionId,
+    }) => {
+        const page = extensionPage
+        const extension = new ExtensionPage(page, extensionId)
+        await extension.loginWithLocalOAuth()
+
+        await page.getByTestId('mode-switch').click()
+        await expect(page).toHaveURL(/chat\.html/)
+
+        await page.goBack()
+        await expect(page).toHaveURL(/parties\.html/)
+
+        // The control must not be stuck from the first activation, whether
+        // the page was restored from the back cache or rebuilt.
+        const control = page.getByTestId('mode-switch')
+        await expect(control).toHaveAttribute('aria-disabled', 'false')
+        await control.click()
+        await expect(page).toHaveURL(/chat\.html/)
+        await expect(page.getByTestId('chat-input')).toBeVisible()
+    })
+
+    test('moves focus under reduced motion without a spatial animation', async ({
+        extensionPage,
+        extensionId,
+    }) => {
+        const page = extensionPage
+        await page.emulateMedia({ reducedMotion: 'reduce' })
+        const extension = new ExtensionPage(page, extensionId)
+        await extension.loginWithLocalOAuth()
+        await observeTransitions(page)
+
+        await page.getByTestId('mode-switch').click()
+        await expect(page).toHaveURL(/chat\.html/)
+        await expect(page.getByTestId('chat-input')).toBeVisible()
+
+        // Focus still moves: reduced motion removes the movement, not the
+        // orientation cue a keyboard user depends on.
+        await expect(page.getByTestId('chat-heading')).toBeFocused()
+
+        // No spatial animation: the keyframes are switched off in CSS.
+        const animations = await page.evaluate(() => {
+            const names: string[] = []
+            for (const animation of document.getAnimations()) {
+                const effect = animation.effect as KeyframeEffect | null
+                const target = effect?.pseudoElement ?? ''
+                if (target.includes('view-transition')) {
+                    names.push(
+                        (animation as Animation & { animationName?: string })
+                            .animationName ?? 'unnamed'
+                    )
+                }
+            }
+            return names
+        })
+        expect(animations.filter((n) => n.startsWith('mode-slide'))).toEqual([])
+    })
+
+    test('keeps the chat transcript in memory only across a mode round trip', async ({
+        extensionPage,
+        extensionId,
+    }) => {
+        const page = extensionPage
+        await mockReplies(page, ['Your balance is 25.00 CC.'])
+        const extension = new ExtensionPage(page, extensionId)
+        await extension.loginWithLocalOAuth()
+        await page.getByTestId('mode-switch').click()
+        await expect(page.getByTestId('chat-input')).toBeVisible()
+
+        await ask(page, 'What is my balance?')
+        await expect(page.getByTestId('chat-assistant-message')).toHaveText(
+            'Your balance is 25.00 CC.'
+        )
+
+        // Leaving chat unloads the document, so the history is gone on return.
+        await page.getByTestId('mode-switch').click()
+        await expect(page).toHaveURL(/parties\.html/)
+        await page.getByTestId('mode-switch').click()
+        await expect(page.getByTestId('chat-input')).toBeVisible()
+
+        await expect(page.getByTestId('chat-user-message')).toHaveCount(0)
+        await expect(page.getByTestId('chat-assistant-message')).toHaveCount(0)
+        await expect(page.getByTestId('chat-transcript')).toContainText(
+            'No messages yet'
+        )
+    })
+
+    test('navigates once when the mode control is activated rapidly', async ({
+        extensionPage,
+        extensionId,
+    }) => {
+        const page = extensionPage
+        const extension = new ExtensionPage(page, extensionId)
+        await extension.loginWithLocalOAuth()
+
+        const context = page.context()
+        const pagesBefore = context.pages().length
+
+        const control = page.getByTestId('mode-switch')
+        // Three activations in quick succession must not stack navigations or
+        // open another window.
+        await control.click({ clickCount: 3, delay: 10 })
+
+        await expect(page).toHaveURL(/chat\.html/)
+        await expect(page.getByTestId('chat-input')).toBeVisible()
+        expect(context.pages().length).toBe(pagesBefore)
+    })
+
+    test('shows the mode control at the compact popup widths', async ({
+        extensionPage,
+        extensionId,
+    }) => {
+        const page = extensionPage
+        const extension = new ExtensionPage(page, extensionId)
+        await extension.loginWithLocalOAuth()
+
+        for (const width of [320, 380]) {
+            await page.setViewportSize({ width, height: 600 })
+            const control = page.getByTestId('mode-switch')
+            await expect(control).toBeVisible()
+            // The destination is what the user needs; the origin may be
+            // hidden at the narrowest width.
+            await expect(control.locator('.mode-destination')).toHaveText(
+                'Chat'
+            )
+            const label = await control.getAttribute('aria-label')
+            expect(label).toContain('Chat')
+        }
+    })
+
+    test('activates with the keyboard from the popup document in a tab', async ({
+        extensionPage,
+        extensionId,
+    }) => {
+        const page = extensionPage
+        // This fixture opens popup.html in a tab, not Chrome's action panel.
+        // Actual panel fallback is verified separately with the supported
+        // browser action trigger and popup-view classification.
+        const extension = new ExtensionPage(page, extensionId)
+        await extension.loginWithLocalOAuth()
+        await observeTransitions(page)
+
+        // Tab to the control, then press Enter: real keys, not a click.
+        const control = page.getByTestId('mode-switch')
+        await control.focus()
+        await page.keyboard.press('Enter')
+
+        await expect(page).toHaveURL(/chat\.html/)
+        await expect(page.getByTestId('chat-input')).toBeVisible()
+        const reveal = await readTransition(page)
+        expect(reveal?.transition).toBe(true)
+        expect(reveal?.mode).toBe('chat')
+    })
+
+    test('activates with the Space key', async ({
+        extensionPage,
+        extensionId,
+    }) => {
+        const page = extensionPage
+        const extension = new ExtensionPage(page, extensionId)
+        await extension.loginWithLocalOAuth()
+
+        const control = page.getByTestId('mode-switch')
+        await control.focus()
+        await page.keyboard.press(' ')
+
+        await expect(page).toHaveURL(/chat\.html/)
+        await expect(page.getByTestId('chat-input')).toBeVisible()
+    })
+
+    test('keeps the composer usable after an error and still switches back', async ({
+        extensionPage,
+        extensionId,
+    }) => {
+        const page = extensionPage
+        await page.route(CHAT_ENDPOINT, async (route) => {
+            await route.abort('connectionrefused')
+        })
+        const extension = new ExtensionPage(page, extensionId)
+        await extension.loginWithLocalOAuth()
+        await page.getByTestId('mode-switch').click()
+        await expect(page.getByTestId('chat-input')).toBeVisible()
+
+        await ask(page, 'Anything waiting for me?')
+        await expect(page.getByTestId('chat-error')).toBeVisible()
+
+        // The error does not strand the user: the composer and the mode
+        // control both still work.
+        await expect(page.getByTestId('chat-input')).toBeEnabled()
+        await page.getByTestId('mode-switch').click()
+        await expect(page).toHaveURL(/parties\.html/)
+    })
+
+    test('switches from the Create Party document with a native transition', async ({
+        extensionPage,
+        extensionId,
+    }) => {
+        const page = extensionPage
+        const extension = new ExtensionPage(page, extensionId)
+        await extension.loginWithLocalOAuth()
+        await page.goto(`chrome-extension://${extensionId}/parties-add.html`)
+        await expect(page.getByTestId('mode-switch')).toBeVisible()
+        await observeTransitions(page)
+        await page.getByTestId('mode-switch').click()
+        await expect(page.getByTestId('chat-input')).toBeVisible()
+        expect((await readTransition(page))?.transition).toBe(true)
+        await expect(page.getByTestId('chat-heading')).toBeFocused()
+    })
+
+    test('runs no mode transition and moves no focus within the wallet', async ({
+        extensionPage,
+        extensionId,
+    }) => {
+        const page = extensionPage
+        const extension = new ExtensionPage(page, extensionId)
+        await extension.loginWithLocalOAuth()
+        await expect(page).toHaveURL(/parties\.html/)
+        await observeTransitions(page)
+
+        // Parties to Create Party is an ordinary wallet navigation, not a
+        // mode switch, even though both documents opt into transitions.
+        await page.goto(`chrome-extension://${extensionId}/parties-add.html`)
+        await expect(page.getByTestId('mode-switch')).toBeVisible()
+
+        const heading = page.getByRole('heading', {
+            name: 'Create a new party',
+        })
+        await expect(heading).toBeVisible()
+
+        const reveal = await readTransition(page)
+        expect(reveal?.mode).toBe('wallet')
+        // No slide ran, whether or not the browser started a transition.
+        expect(reveal?.animated).toBe(false)
+        expect(reveal?.animations ?? []).toEqual([])
+        // And the arriving heading must not have stolen focus. Asserted on a
+        // heading proven visible above, so this cannot pass by absence.
+        await expect(heading).not.toBeFocused()
+    })
+
+    test('runs no mode transition returning within the wallet', async ({
+        extensionPage,
+        extensionId,
+    }) => {
+        const page = extensionPage
+        const extension = new ExtensionPage(page, extensionId)
+        await extension.loginWithLocalOAuth()
+        await page.goto(`chrome-extension://${extensionId}/parties-add.html`)
+        await expect(page.getByTestId('mode-switch')).toBeVisible()
+        await observeTransitions(page)
+
+        // Create Party back to Parties is still wallet to wallet.
+        await page.goto(`chrome-extension://${extensionId}/parties.html`)
+        const heading = page.getByRole('heading', { name: 'Parties' })
+        await expect(heading).toBeVisible()
+
+        const reveal = await readTransition(page)
+        expect(reveal?.animated).toBe(false)
+        await expect(heading).not.toBeFocused()
+    })
+
+    test('animates the slide in both directions across the boundary', async ({
+        extensionPage,
+        extensionId,
+    }) => {
+        const page = extensionPage
+        const extension = new ExtensionPage(page, extensionId)
+        await extension.loginWithLocalOAuth()
+        await observeTransitions(page)
+
+        // Wallet to chat: the old view leaves left, the new arrives right.
+        await page.getByTestId('mode-switch').click()
+        await expect(page.getByTestId('chat-input')).toBeVisible()
+        const toChat = await readTransition(page)
+        expect(toChat?.transition).toBe(true)
+        expect(toChat?.animated).toBe(true)
+        expect(toChat?.animations).toEqual(
+            expect.arrayContaining([
+                'mode-slide-out-to-left',
+                'mode-slide-in-from-right',
+            ])
+        )
+        await expect(page.getByTestId('chat-heading')).toBeFocused()
+
+        // Chat back to wallet: the opposite pair of keyframes.
+        await page.getByTestId('mode-switch').click()
+        await expect(page).toHaveURL(/parties\.html/)
+        const toWallet = await readTransition(page)
+        expect(toWallet?.transition).toBe(true)
+        expect(toWallet?.animated).toBe(true)
+        expect(toWallet?.animations).toEqual(
+            expect.arrayContaining([
+                'mode-slide-out-to-right',
+                'mode-slide-in-from-left',
+            ])
+        )
+    })
+
+    test('reports no aborted transition leaving the popup document', async ({
+        extensionPage,
+        extensionId,
+    }) => {
+        const page = extensionPage
+        const errors = collectPageErrors(page)
+        const extension = new ExtensionPage(page, extensionId)
+
+        // popup.html hands off to login.html before sign-in, and the fixture
+        // starts there, so this covers popup to login.
+        await extension.loginWithLocalOAuth()
+
+        // And popup to approve, the other destination it redirects to.
+        await page.goto(`chrome-extension://${extensionId}/popup.html`)
+        await page.goto(`chrome-extension://${extensionId}/approve.html`)
+        await expect(page).toHaveURL(/approve\.html/)
+
+        // Neither destination opts into view transitions, so the popup must
+        // not opt in either: that combination is what Chrome aborts.
+        const aborted = errors.filter(
+            (message) =>
+                message.includes('ViewTransition opt-in disabled') ||
+                message.includes('Transition was aborted')
+        )
+        expect(aborted).toEqual([])
+    })
+
+    test('shows no mode control on the approval surface', async ({
+        extensionPage,
+        extensionId,
+    }) => {
+        const page = extensionPage
+        const extension = new ExtensionPage(page, extensionId)
+        await extension.loginWithLocalOAuth()
+
+        await page.goto(`chrome-extension://${extensionId}/approve.html`)
+        // Approval decides a single request, so it offers no mode change.
+        await expect(page.getByTestId('mode-switch')).toHaveCount(0)
     })
 })

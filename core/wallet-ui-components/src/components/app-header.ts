@@ -20,6 +20,26 @@ export class CopyDappApiUrlEvent extends Event {
     }
 }
 
+/**
+ * Announced just before the header navigates between the wallet and chat
+ * modes. The visible animation is a native cross-document view transition
+ * owned by the destination documents' own CSS, so a host needs this only to
+ * observe the switch, or to cancel it with preventDefault() and navigate
+ * itself. A host that does nothing gets a plain, immediate navigation.
+ */
+export class ModeSwitchEvent extends Event {
+    constructor(
+        readonly href: string,
+        readonly direction: 'forward' | 'back'
+    ) {
+        super('mode-switch', {
+            bubbles: true,
+            composed: true,
+            cancelable: true,
+        })
+    }
+}
+
 @customElement('app-header')
 export class AppHeader extends BaseElement {
     @property({ type: String }) iconSrc: string = 'images/icon.png'
@@ -27,14 +47,22 @@ export class AppHeader extends BaseElement {
     @property({ type: Boolean }) networkConnected = false
     @property({ type: String }) dappApiUrl: string = ''
     /**
-     * Target for the Chat menu item. The item is only rendered when a host
-     * sets this, so surfaces without a chat page (the remote web UI) show no
-     * chat link. The host supplies the href because only it knows how its own
-     * routes map to pages.
+     * Target for the visible Chat mode control. The control is only rendered
+     * when a host sets this, so surfaces without a chat page (the remote web
+     * UI) show no mode control. The host supplies the href because only it
+     * knows how its own routes map to pages.
      */
     @property({ type: String }) chatHref: string = ''
+    /**
+     * Target for the visible Wallet mode control, set by the chat page so the
+     * same control navigates back. A host that sets both gets the wallet
+     * destination, because the chat surface is the one that returns.
+     */
+    @property({ type: String }) walletHref: string = ''
 
     @state() private menuOpen = false
+    /** Latched on the first activation, so rapid clicks navigate once. */
+    @state() private switching = false
     @state() private darkMode = localStorage.getItem('theme') === 'dark'
 
     static styles = [
@@ -124,9 +152,73 @@ export class AppHeader extends BaseElement {
                 max-width: min(36vw, 280px);
             }
 
+            .header-end {
+                justify-self: end;
+                display: inline-flex;
+                align-items: center;
+                gap: 0.25rem;
+                min-width: 0;
+            }
+
+            /*
+             * The mode control is a primary header action, not a menu entry:
+             * it names the current mode and the destination so the label alone
+             * says where activating it goes.
+             */
+            .mode-switch {
+                display: inline-flex;
+                align-items: center;
+                gap: 0.3rem;
+                border: 1px solid var(--wg-border);
+                border-radius: 999px;
+                background: var(--wg-surface);
+                color: var(--wg-text);
+                padding: 0.22rem 0.5rem;
+                font-size: var(--wg-font-size-sm);
+                font-weight: var(--wg-font-weight-semibold);
+                line-height: 1;
+                cursor: pointer;
+                max-width: 150px;
+            }
+
+            .mode-switch:hover {
+                background: rgba(var(--wg-accent-rgb), 0.1);
+            }
+
+            .mode-switch:focus-visible {
+                outline: 2px solid var(--wg-accent);
+                outline-offset: 1px;
+            }
+
+            .mode-current {
+                color: var(--wg-text-secondary);
+                font-weight: var(--wg-font-weight-medium);
+                white-space: nowrap;
+                overflow: hidden;
+                text-overflow: ellipsis;
+            }
+
+            .mode-arrow {
+                color: var(--wg-text-secondary);
+                flex: 0 0 auto;
+            }
+
+            .mode-destination {
+                white-space: nowrap;
+                overflow: hidden;
+                text-overflow: ellipsis;
+            }
+
+            /* Compact popup widths keep the destination, drop the origin. */
+            @media (max-width: 360px) {
+                .mode-current,
+                .mode-arrow {
+                    display: none;
+                }
+            }
+
             .menu-wrap {
                 position: relative;
-                justify-self: end;
             }
 
             .page-trigger {
@@ -221,10 +313,12 @@ export class AppHeader extends BaseElement {
         super.connectedCallback()
         this.updateThemeAttribute()
         document.addEventListener('click', this.handleOutsideClick)
+        window.addEventListener('pageshow', this.handlePageShow)
     }
 
     disconnectedCallback() {
         document.removeEventListener('click', this.handleOutsideClick)
+        window.removeEventListener('pageshow', this.handlePageShow)
         super.disconnectedCallback()
     }
 
@@ -256,12 +350,72 @@ export class AppHeader extends BaseElement {
     }
 
     /**
-     * Navigate to an href the host already resolved, bypassing the shared
-     * route mapping. Used for the Chat item, whose page is extension-only.
+     * The mode this header is showing, and where activating the control goes.
+     * A host sets exactly one href per surface: the wallet pages set chatHref,
+     * the chat page sets walletHref. Returning to the wallet wins when a host
+     * sets both, because only the chat surface returns.
      */
-    private navigateToHref(href: string) {
+    private get modeTarget(): {
+        current: string
+        destination: string
+        href: string
+        direction: 'forward' | 'back'
+    } | null {
+        if (this.walletHref) {
+            return {
+                current: 'Chat',
+                destination: 'Wallet',
+                href: this.walletHref,
+                direction: 'back',
+            }
+        }
+        if (this.chatHref) {
+            return {
+                current: 'Wallet',
+                destination: 'Chat',
+                href: this.chatHref,
+                direction: 'forward',
+            }
+        }
+        return null
+    }
+
+    /**
+     * Navigate to an href the host already resolved, bypassing the shared
+     * route mapping, because the chat page is extension-only.
+     *
+     * Repeated activation must not navigate twice, so the first activation
+     * latches. A host may cancel the event and navigate itself.
+     */
+    private switchMode(target: {
+        href: string
+        direction: 'forward' | 'back'
+    }) {
+        if (this.switching) return
+        this.switching = true
         this.menuOpen = false
-        window.location.href = href
+
+        const event = new ModeSwitchEvent(target.href, target.direction)
+        const proceed = this.dispatchEvent(event)
+        if (proceed) {
+            window.location.href = target.href
+            return
+        }
+
+        // A host that cancels owns the navigation, so this header may still
+        // be here afterwards: release the latch so the control keeps working.
+        this.switching = false
+    }
+
+    /**
+     * Release the latch when this document is restored from the back/forward
+     * cache. The page was never replaced, so without this the control would
+     * stay latched after a back navigation and refuse to switch again.
+     */
+    private handlePageShow = (event: PageTransitionEvent) => {
+        if (event.persisted) {
+            this.switching = false
+        }
     }
 
     private logout() {
@@ -299,101 +453,121 @@ export class AppHeader extends BaseElement {
                     <span class="network-name">${this.networkName}</span>
                 </div>
 
-                <div class="menu-wrap">
-                    <button
-                        class="page-trigger"
-                        type="button"
-                        aria-haspopup="menu"
-                        aria-expanded=${this.menuOpen}
-                        @click=${this.toggleMenu}
-                    >
-                        <span
-                            class="page-trigger-icon ${
-                                this.menuOpen ? 'open' : ''
-                            }"
-                        >
-                            ${menuIcon}
-                        </span>
-                    </button>
-
-                    <div class="dropdown ${this.menuOpen ? 'open' : ''}">
-                        ${
-                            this.chatHref
-                                ? html`<button
-                                      type="button"
-                                      class="menu-item"
-                                      data-testid="menu-chat"
-                                      @click=${() => this.navigateToHref(this.chatHref)}
-                                  >
-                                      <span>Chat</span>
-                                  </button>`
-                                : nothing
-                        }
+                <div class="header-end">
+                    ${this.renderModeSwitch()}
+                    <div class="menu-wrap">
                         <button
+                            class="page-trigger"
                             type="button"
-                            class="menu-item"
-                            @click=${() => this.navigateTo('/parties/')}
+                            aria-haspopup="menu"
+                            aria-expanded=${this.menuOpen}
+                            @click=${this.toggleMenu}
                         >
-                            <span>Parties</span>
-                        </button>
-                        <button
-                            type="button"
-                            class="menu-item"
-                            @click=${() => this.navigateTo('/activities/')}
-                        >
-                            <span>Activities</span>
-                        </button>
-                        <button
-                            type="button"
-                            class="menu-item"
-                            @click=${() => this.navigateTo('/networks/')}
-                        >
-                            <span>Networks</span>
-                        </button>
-                        <button
-                            type="button"
-                            class="menu-item"
-                            @click=${() => this.navigateTo('/api-keys/')}
-                        >
-                            <span>API Keys</span>
-                        </button>
-                        <button
-                            type="button"
-                            class="menu-item"
-                            @click=${() =>
-                                this.navigateTo('/identity-providers/')}
-                        >
-                            <span>Identity Providers</span>
-                        </button>
-                        <button
-                            type="button"
-                            class="menu-item menu-item-with-icon"
-                            title=${this.dappApiUrl || 'Copy dApp API URL'}
-                            aria-label=${
-                                this.dappApiUrl
-                                    ? `Copy dApp API URL: ${this.dappApiUrl}`
-                                    : 'Copy dApp API URL'
-                            }
-                            @click=${this.copyDappApiUrl}
-                        >
-                            <span>Dapp API URL</span>
-                            <span class="menu-item-icon" aria-hidden="true"
-                                >${clipboardIcon}</span
+                            <span
+                                class="page-trigger-icon ${
+                                    this.menuOpen ? 'open' : ''
+                                }"
                             >
+                                ${menuIcon}
+                            </span>
                         </button>
 
-                        <div class="menu-divider"></div>
+                        <div class="dropdown ${this.menuOpen ? 'open' : ''}">
+                            <button
+                                type="button"
+                                class="menu-item"
+                                @click=${() => this.navigateTo('/parties/')}
+                            >
+                                <span>Parties</span>
+                            </button>
+                            <button
+                                type="button"
+                                class="menu-item"
+                                @click=${() => this.navigateTo('/activities/')}
+                            >
+                                <span>Activities</span>
+                            </button>
+                            <button
+                                type="button"
+                                class="menu-item"
+                                @click=${() => this.navigateTo('/networks/')}
+                            >
+                                <span>Networks</span>
+                            </button>
+                            <button
+                                type="button"
+                                class="menu-item"
+                                @click=${() => this.navigateTo('/api-keys/')}
+                            >
+                                <span>API Keys</span>
+                            </button>
+                            <button
+                                type="button"
+                                class="menu-item"
+                                @click=${() =>
+                                    this.navigateTo('/identity-providers/')}
+                            >
+                                <span>Identity Providers</span>
+                            </button>
+                            <button
+                                type="button"
+                                class="menu-item menu-item-with-icon"
+                                title=${this.dappApiUrl || 'Copy dApp API URL'}
+                                aria-label=${
+                                    this.dappApiUrl
+                                        ? `Copy dApp API URL: ${this.dappApiUrl}`
+                                        : 'Copy dApp API URL'
+                                }
+                                @click=${this.copyDappApiUrl}
+                            >
+                                <span>Dapp API URL</span>
+                                <span class="menu-item-icon" aria-hidden="true"
+                                    >${clipboardIcon}</span
+                                >
+                            </button>
 
-                        <button
-                            type="button"
-                            class="menu-item"
-                            @click=${this.logout}
-                        >
-                            <span>Logout</span>
-                        </button>
+                            <div class="menu-divider"></div>
+
+                            <button
+                                type="button"
+                                class="menu-item"
+                                @click=${this.logout}
+                            >
+                                <span>Logout</span>
+                            </button>
+                        </div>
                     </div>
                 </div>
             </header>
         `
+    }
+
+    /**
+     * The visible mode control. Both the current mode and the destination are
+     * named, so the label says where activating it goes; the accessible name
+     * carries the same pair when the compact layout hides the origin.
+     */
+    private renderModeSwitch() {
+        const target = this.modeTarget
+        if (!target) return nothing
+
+        // The accessible name starts with the visible text, so speech input
+        // that says what is on screen still matches it (label in name).
+        const label = `${target.current} → ${target.destination}, switch to ${target.destination} mode`
+
+        return html`<button
+            type="button"
+            class="mode-switch"
+            data-testid="mode-switch"
+            data-mode-destination=${target.destination.toLowerCase()}
+            aria-label=${label}
+            title=${label}
+            aria-disabled=${this.switching ? 'true' : 'false'}
+            @click=${() => this.switchMode(target)}
+        >
+            <span class="mode-current">${target.current}</span>
+            <span class="mode-arrow" aria-hidden="true">→</span>
+            <span class="mode-destination">${target.destination}</span>
+        </button>`
     }
 }

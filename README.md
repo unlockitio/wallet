@@ -220,7 +220,27 @@ Ollama over `http://localhost` is fine, since nothing leaves the host).
 
 #### Using the chat from the extension
 
-The extension has a chat page at **Chat** in the header menu. It calls the chat
+The extension has a chat page, reached with the mode control in the header. The
+control is always visible, next to the header menu, and names both the mode you
+are in and the one it switches to: **Wallet → Chat** on the wallet pages, and
+**Chat → Wallet** on the chat page, which returns to the Parties page. There is
+no setting to turn on first, and no stored mode preference: the page you are on
+is the mode you are in. At the narrowest popup width the control keeps the
+destination and drops the origin, and its accessible name always carries both.
+
+In a browser tab, switching navigates immediately with a native
+cross-document view transition: the old page slides out while the new one
+slides in, with opposite directions for the return. The snapshots overlap for
+about 200 ms, rather than playing two sequential animations. Chrome's action
+popup resizes between pages, which aborts native snapshots, so it instead uses
+a bounded 100 ms exit followed by a 100 ms arrival. Its consume-once,
+short-lived session hint contains only presentation metadata, not a mode
+preference or conversation. With reduced motion there is no movement or
+artificial navigation delay, and focus still moves to the arriving heading. The approval and
+signing surfaces show no mode control: those pages exist to decide a single
+request.
+
+The chat page calls the chat
 service directly at `http://127.0.0.1:8090/v1/chat`, so the service must be
 running and must accept the extension's origin. An unpacked extension's ID
 changes per install, so allow extension origins for local development:
@@ -250,7 +270,8 @@ If the service is not running, the chat page says so and offers a retry; it
 does not fail silently. The assistant only explains wallet information: it
 cannot approve, sign, submit or execute anything, and this page sends no
 transaction. Conversations are held in memory only and are gone when the page
-closes.
+closes, including when you switch back to the wallet: returning to chat starts
+an empty conversation, and nothing is written to storage.
 
 Work on the service itself with the toolchain in `llm-chat/rust-toolchain.toml`:
 

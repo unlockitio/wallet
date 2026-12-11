@@ -1,0 +1,114 @@
+/*
+ * Copyright (c) 2025-2026 Digital Asset (Switzerland) GmbH and/or its affiliates. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * The wallet/chat mode switch animation.
+ *
+ * This is a native cross-document view transition: the browser captures the
+ * outgoing page and animates it out while the incoming page animates in. No
+ * script drives it, and nothing is stored between the two documents.
+ *
+ * All actual nonsensitive wallet documents link this file: Chat, Parties,
+ * Create Party and Popup. Approval, login and error documents do not opt in.
+ * Both documents must opt in, or the browser runs no transition at all.
+ *
+ * The `@view-transition` opt-in itself is NOT here: it must be parsed before
+ * the first rendering opportunity, and a linked stylesheet arrives measurably
+ * too late for that, so each mode document carries it inline in its head.
+ * This file holds the animation, which is only read once a transition starts.
+ */
+
+/* Both snapshots animate concurrently, with direction selected below. */
+::view-transition-old(root),
+::view-transition-new(root) {
+    /* Old and new snapshots overlap, so each lasts 200ms: total 200ms,
+       not 400ms. Navigation itself has no artificial exit delay. */
+    animation-duration: 200ms;
+    animation-timing-function: ease-out;
+}
+
+/*
+ * The arriving document styles both snapshots, so the direction needs no
+ * script and no view-transition type: each mode document declares which way
+ * it is entered with data-mode on its <html> element. Going to chat moves
+ * left; coming back moves right.
+ */
+html[data-mode='chat'] {
+    &::view-transition-old(root) {
+        animation-name: mode-slide-out-to-left;
+    }
+
+    &::view-transition-new(root) {
+        animation-name: mode-slide-in-from-right;
+    }
+}
+
+html[data-mode='wallet'] {
+    &::view-transition-old(root) {
+        animation-name: mode-slide-out-to-right;
+    }
+
+    &::view-transition-new(root) {
+        animation-name: mode-slide-in-from-left;
+    }
+}
+
+@keyframes mode-slide-out-to-left {
+    to {
+        transform: translateX(-16px);
+        opacity: 0;
+    }
+}
+
+@keyframes mode-slide-in-from-right {
+    from {
+        transform: translateX(16px);
+        opacity: 0;
+    }
+}
+
+@keyframes mode-slide-out-to-right {
+    to {
+        transform: translateX(16px);
+        opacity: 0;
+    }
+}
+
+@keyframes mode-slide-in-from-left {
+    from {
+        transform: translateX(-16px);
+        opacity: 0;
+    }
+}
+
+/* Action popups resize between documents, aborting native snapshots. */
+html[data-action-popup='true'] {
+    view-transition-name: none;
+}
+
+html[data-mode-exit='forward'] body {
+    animation: mode-slide-out-to-left 100ms ease-in both;
+}
+html[data-mode-exit='back'] body {
+    animation: mode-slide-out-to-right 100ms ease-in both;
+}
+html[data-mode-entry='forward'] body {
+    animation: mode-slide-in-from-right 100ms ease-out;
+}
+html[data-mode-entry='back'] body {
+    animation: mode-slide-in-from-left 100ms ease-out;
+}
+
+/*
+ * Reduced motion: no spatial movement and no added delay. The transition
+ * itself still runs, so the arriving page still moves focus to its heading;
+ * only the animation is removed.
+ */
+@media (prefers-reduced-motion: reduce) {
+    ::view-transition-old(root),
+    ::view-transition-new(root),
+    html[data-mode-exit] body,
+    html[data-mode-entry] body {
+        animation: none;
+    }
+}
