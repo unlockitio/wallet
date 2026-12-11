@@ -457,6 +457,152 @@ describe('TransactionService.execute completion recovery', () => {
         }
     })
 
+    it('retries a failed completion page and recovers the real outcome', async () => {
+        vi.useFakeTimers()
+        try {
+            const s = setup()
+            s.postWithRetry
+                .mockRejectedValueOnce('503 pekko request timeout')
+                .mockRejectedValueOnce(
+                    'The server was not able to produce a timely response'
+                )
+                .mockResolvedValueOnce([completion()])
+            const pending = s.execute()
+            const assertion = expect(pending).resolves.toEqual({
+                updateId: 'real-update',
+                completionOffset: 22,
+            })
+            await vi.advanceTimersByTimeAsync(10_000)
+            await assertion
+            // Submit once; the failed page is retried at the same offset.
+            expect(
+                s.postWithRetry.mock.calls.filter(
+                    ([path]) =>
+                        path === '/v2/interactive-submission/executeAndWait'
+                )
+            ).toHaveLength(1)
+            expect(s.signTransaction).toHaveBeenCalledTimes(1)
+            expect(s.postWithRetry.mock.calls[1]?.[1].beginExclusive).toBe(10)
+            expect(s.postWithRetry.mock.calls[2]?.[1].beginExclusive).toBe(10)
+            expect(s.store.setTransactionStatus).toHaveBeenCalledWith(
+                'tx-1',
+                'executed',
+                { payload: { updateId: 'real-update', completionOffset: 22 } },
+                { expectedStatus: 'signed' }
+            )
+        } finally {
+            vi.useRealTimers()
+        }
+    })
+
+    it('stays signed and unknown when every completion page keeps failing', async () => {
+        vi.useFakeTimers()
+        try {
+            const s = setup()
+            s.postWithRetry.mockRejectedValue('503 service unavailable')
+            const pending = s.execute()
+            const assertion = expect(pending).rejects.toThrow(
+                'Execution outcome unknown for command cmd-1'
+            )
+            await vi.advanceTimersByTimeAsync(120_000)
+            await assertion
+            const pages = s.postWithRetry.mock.calls.filter(
+                ([path]) => path === '/v2/commands/completions'
+            )
+            expect(pages.length).toBeGreaterThan(1)
+            expect(pages.length).toBeLessThanOrEqual(16)
+            expect(s.postWithRetry.mock.calls[1]?.[4].signal.aborted).toBe(true)
+            expect(s.store.setTransactionStatus).not.toHaveBeenCalled()
+        } finally {
+            vi.useRealTimers()
+        }
+    })
+
+    /**
+     * AbortSignal.timeout is not driven by Vitest's fake timers, so these
+     * tests replace it with controllers: 60_000 is the overall deadline and
+     * 25_000 the per-page cap, which also asserts both budgets explicitly.
+     */
+    function withTimeoutControllers() {
+        const deadline = new AbortController()
+        const pages: AbortController[] = []
+        const timeout = vi
+            .spyOn(AbortSignal, 'timeout')
+            .mockImplementation((ms: number) => {
+                if (ms === 60_000) return deadline.signal
+                expect(ms).toBe(25_000)
+                const page = new AbortController()
+                pages.push(page)
+                return page.signal
+            })
+        return { deadline, pages, timeout }
+    }
+
+    it('caps one hung completion page instead of spending the whole budget', async () => {
+        vi.useFakeTimers()
+        const { pages, timeout } = withTimeoutControllers()
+        try {
+            const s = setup()
+            s.postWithRetry
+                .mockRejectedValueOnce('503')
+                .mockImplementationOnce(
+                    async (...args) =>
+                        new Promise((_resolve, reject) => {
+                            const pageSignal = args[4].signal as AbortSignal
+                            pageSignal.addEventListener(
+                                'abort',
+                                () => reject(pageSignal.reason),
+                                { once: true }
+                            )
+                        })
+                )
+                .mockResolvedValueOnce([completion()])
+            const pending = s.execute()
+            const assertion = expect(pending).resolves.toEqual({
+                updateId: 'real-update',
+                completionOffset: 22,
+            })
+            await vi.advanceTimersByTimeAsync(0)
+            // The hung page hits its own cap; the lookup continues.
+            pages[0]?.abort(new Error('page timeout'))
+            await vi.advanceTimersByTimeAsync(10_000)
+            await assertion
+            expect(timeout).toHaveBeenCalledWith(60_000)
+            expect(timeout).toHaveBeenCalledWith(25_000)
+            expect(
+                s.postWithRetry.mock.calls.filter(
+                    ([path]) => path === '/v2/commands/completions'
+                ).length
+            ).toBe(2)
+        } finally {
+            timeout.mockRestore()
+            vi.useRealTimers()
+        }
+    })
+
+    it('ends promptly when the deadline fires during the retry delay', async () => {
+        vi.useFakeTimers()
+        const { deadline, timeout } = withTimeoutControllers()
+        try {
+            const s = setup()
+            s.postWithRetry.mockRejectedValue('503')
+            const pending = s.execute()
+            const assertion = expect(pending).rejects.toThrow(
+                'Execution outcome unknown for command cmd-1'
+            )
+            await vi.advanceTimersByTimeAsync(0)
+            const callsBefore = s.postWithRetry.mock.calls.length
+            // Abort mid-delay: the wait ends at once, with no further read.
+            deadline.abort(new Error('deadline'))
+            await assertion
+            expect(s.postWithRetry.mock.calls.length).toBe(callsBefore)
+            expect(s.store.setTransactionStatus).not.toHaveBeenCalled()
+        } finally {
+            timeout.mockRestore()
+            vi.useRealTimers()
+        }
+    })
+
     it('caps completion reads when pages keep arriving, leaving signed', async () => {
         const s = setup()
         s.postWithRetry

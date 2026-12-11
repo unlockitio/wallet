@@ -35,6 +35,14 @@ const NO_RETRY_OPTIONS = {
 /** Pause between empty completion pages, so the deadline bounds the lookup. */
 const COMPLETION_POLL_DELAY_MS = 5_000
 
+/**
+ * Cap for one completions page. The server's own idle timeout is 10s, and a
+ * 503 was observed taking 20.6s, which alone consumed a third of the budget.
+ * 25s leaves room for that slow-but-answering case while still guaranteeing at
+ * least two attempts inside the deadline when a page hangs outright.
+ */
+const COMPLETION_PAGE_TIMEOUT_MS = 25_000
+
 /** Resolves after `ms`, or rejects as soon as `signal` aborts. */
 function abortableDelay(ms: number, signal: AbortSignal): Promise<void> {
     return new Promise((resolve, reject) => {
@@ -340,18 +348,45 @@ export class TransactionService {
             for (let attempt = 0; attempt < 16; attempt++) {
                 signal.throwIfAborted()
                 let sawCompletion = false
-                const responses = await ledgerClient.postWithRetry(
-                    '/v2/commands/completions',
-                    { userId, parties: [partyId], beginExclusive },
-                    NO_RETRY_OPTIONS,
-                    {
-                        query: {
-                            limit: '100',
-                            stream_idle_timeout_ms: '10000',
+                let responses
+                // One page's own cap, so a hung read cannot eat the deadline.
+                const pageSignal = AbortSignal.any([
+                    signal,
+                    AbortSignal.timeout(COMPLETION_PAGE_TIMEOUT_MS),
+                ])
+                try {
+                    responses = await ledgerClient.postWithRetry(
+                        '/v2/commands/completions',
+                        { userId, parties: [partyId], beginExclusive },
+                        NO_RETRY_OPTIONS,
+                        {
+                            query: {
+                                limit: '100',
+                                stream_idle_timeout_ms: '10000',
+                            },
                         },
-                    },
-                    { signal }
-                )
+                        { signal: pageSignal }
+                    )
+                } catch (pageError: unknown) {
+                    // A failed read (503, timeout, raw string) says nothing
+                    // about the submission, so retry the same offset until the
+                    // deadline or the cap. Only the deadline or the caller ends
+                    // the loop, and that is rethrown by throwIfAborted below.
+                    signal.throwIfAborted()
+                    this.logger.warn(
+                        {
+                            commandId: transaction.commandId,
+                            attempt: attempt + 1,
+                            error:
+                                pageError instanceof Error
+                                    ? pageError.message
+                                    : String(pageError),
+                        },
+                        'Completion page read failed; retrying'
+                    )
+                    await abortableDelay(COMPLETION_POLL_DELAY_MS, signal)
+                    continue
+                }
                 signal.throwIfAborted()
                 for (const response of responses) {
                     const wrapped = response.completionResponse
