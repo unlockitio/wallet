@@ -57,7 +57,7 @@ const logger = {
 function createStore(transaction: Transaction = signedTransaction) {
     return {
         getTransaction: vi.fn().mockResolvedValue(transaction),
-        setTransactionStatus: vi.fn().mockResolvedValue(undefined),
+        setTransactionStatus: vi.fn().mockResolvedValue(true),
         setTransactionSigned: vi.fn().mockResolvedValue(undefined),
     } as unknown as Store & {
         getTransaction: ReturnType<typeof vi.fn>
@@ -82,9 +82,11 @@ function createDriver(
 
 function createLedgerClient(result: unknown = { updateId: 'update-1' }) {
     const postWithRetry = vi.fn().mockResolvedValue(result)
+    const getWithRetry = vi.fn().mockResolvedValue({ offset: 10 })
     return {
-        client: { postWithRetry } as unknown as LedgerClient,
+        client: { postWithRetry, getWithRetry } as unknown as LedgerClient,
         postWithRetry,
+        getWithRetry,
     }
 }
 
@@ -177,7 +179,8 @@ describe('TransactionService.execute signature source', () => {
         expect(store.setTransactionStatus).toHaveBeenCalledWith(
             signedTransaction.id,
             'executed',
-            { payload: { updateId: 'update-1' } }
+            { payload: { updateId: 'update-1' } },
+            { expectedStatus: 'signed' }
         )
     })
 })
@@ -286,6 +289,333 @@ describe('TransactionService.execute fail-closed paths', () => {
     })
 })
 
+describe('TransactionService.execute completion recovery', () => {
+    function setup() {
+        const store = createStore()
+        const { driver, signTransaction } = createDriver(
+            vi.fn().mockResolvedValue({ signature: 'driver-signature' })
+        )
+        const ledger = createLedgerClient()
+        const service = new TransactionService(store, logger, driver)
+        const execute = () =>
+            service.execute(
+                USER_ID,
+                wallet,
+                signedTransaction,
+                executeParams,
+                ledger.client
+            )
+        return { store, signTransaction, ...ledger, execute }
+    }
+
+    function completion(overrides: Record<string, unknown> = {}) {
+        return {
+            completionResponse: {
+                Completion: {
+                    value: {
+                        userId: USER_ID,
+                        actAs: [wallet.partyId],
+                        commandId: signedTransaction.commandId,
+                        status: { code: 0 },
+                        updateId: 'real-update',
+                        offset: 22,
+                        ...overrides,
+                    },
+                },
+            },
+        }
+    }
+
+    it('recovers acceptance after a raw 503 without resubmitting or resigning', async () => {
+        const s = setup()
+        s.postWithRetry
+            .mockRejectedValueOnce('503 pekko request timeout')
+            .mockResolvedValueOnce([completion()])
+        await expect(s.execute()).resolves.toEqual({
+            updateId: 'real-update',
+            completionOffset: 22,
+        })
+        expect(s.getWithRetry).toHaveBeenCalledWith('/v2/state/ledger-end')
+        expect(s.postWithRetry.mock.calls[1]?.[1]).toEqual({
+            userId: USER_ID,
+            parties: [wallet.partyId],
+            beginExclusive: 10,
+        })
+        expect(s.postWithRetry.mock.calls[1]?.[4].signal).toBeInstanceOf(
+            AbortSignal
+        )
+        expect(
+            s.postWithRetry.mock.calls.filter(
+                ([path]) => path === '/v2/interactive-submission/executeAndWait'
+            )
+        ).toHaveLength(1)
+        expect(s.signTransaction).toHaveBeenCalledTimes(1)
+        expect(s.store.setTransactionStatus).toHaveBeenCalledWith(
+            'tx-1',
+            'executed',
+            { payload: { updateId: 'real-update', completionOffset: 22 } },
+            { expectedStatus: 'signed' }
+        )
+    })
+
+    it('finds a completion already recorded between capture and the submit error', async () => {
+        const s = setup()
+        const recorded = [completion()]
+        s.postWithRetry
+            .mockImplementationOnce(async () => {
+                throw new Error('timeout after acceptance')
+            })
+            .mockResolvedValueOnce(recorded)
+        await expect(s.execute()).resolves.toEqual({
+            updateId: 'real-update',
+            completionOffset: 22,
+        })
+        expect(s.postWithRetry.mock.calls[1]?.[1].beginExclusive).toBe(10)
+        expect(s.getWithRetry.mock.invocationCallOrder[0]).toBeLessThan(
+            s.postWithRetry.mock.invocationCallOrder[0]!
+        )
+    })
+
+    it('persists a real matched rejection as failed', async () => {
+        const s = setup()
+        s.postWithRetry
+            .mockRejectedValueOnce(new Error('503'))
+            .mockResolvedValueOnce([
+                completion({
+                    status: { code: 7, message: 'permission denied' },
+                    updateId: undefined,
+                }),
+            ])
+        await expect(s.execute()).rejects.toThrow('permission denied')
+        expect(s.store.setTransactionStatus).toHaveBeenCalledWith(
+            'tx-1',
+            'failed',
+            { failureReason: 'permission denied' },
+            { expectedStatus: 'signed' }
+        )
+    })
+
+    it.each([
+        { userId: 'other-user' },
+        { actAs: ['other-party'] },
+        {
+            commandId: 'other-command',
+            submissionId: signedTransaction.commandId,
+        },
+        { status: undefined },
+        { updateId: '' },
+    ])(
+        'does not attribute an unrelated or incomplete completion %j',
+        async (other) => {
+            const s = setup()
+            s.postWithRetry
+                .mockRejectedValueOnce('503')
+                .mockResolvedValue([completion(other)])
+            await expect(s.execute()).rejects.toThrow(
+                'Execution outcome unknown for command cmd-1'
+            )
+            expect(s.store.setTransactionStatus).not.toHaveBeenCalled()
+            expect(s.postWithRetry.mock.calls.length).toBeLessThanOrEqual(17)
+            expect(s.postWithRetry.mock.calls[1]?.[4].signal.aborted).toBe(true)
+        },
+        20_000
+    )
+
+    it('advances past unrelated completions to find the command on a later page', async () => {
+        const s = setup()
+        s.postWithRetry
+            .mockRejectedValueOnce('503')
+            .mockResolvedValueOnce([
+                completion({ commandId: 'other-command', offset: 21 }),
+            ])
+            .mockResolvedValueOnce([completion()])
+        await expect(s.execute()).resolves.toEqual({
+            updateId: 'real-update',
+            completionOffset: 22,
+        })
+        expect(s.postWithRetry.mock.calls[2]?.[1].beginExclusive).toBe(21)
+    })
+
+    it('paces empty completion pages so the cap cannot exhaust instantly', async () => {
+        vi.useFakeTimers()
+        try {
+            const s = setup()
+            s.postWithRetry.mockRejectedValueOnce('503').mockResolvedValue([])
+            const pending = s.execute()
+            const assertion = expect(pending).rejects.toThrow(
+                'Execution outcome unknown for command cmd-1'
+            )
+            await vi.advanceTimersByTimeAsync(1_000)
+            // One page read, then waiting: no burn-through inside a second.
+            expect(s.postWithRetry).toHaveBeenCalledTimes(2)
+            await vi.advanceTimersByTimeAsync(120_000)
+            await assertion
+            expect(s.postWithRetry.mock.calls[1]?.[4].signal.aborted).toBe(true)
+            expect(s.store.setTransactionStatus).not.toHaveBeenCalled()
+        } finally {
+            vi.useRealTimers()
+        }
+    })
+
+    it('caps completion reads when pages keep arriving, leaving signed', async () => {
+        const s = setup()
+        s.postWithRetry
+            .mockRejectedValueOnce('503')
+            .mockResolvedValue([completion({ commandId: 'other-command' })])
+        await expect(s.execute()).rejects.toThrow(
+            'Execution outcome unknown for command cmd-1'
+        )
+        expect(s.postWithRetry).toHaveBeenCalledTimes(17)
+        expect(s.postWithRetry.mock.calls[1]?.[4].signal.aborted).toBe(true)
+        expect(s.store.setTransactionStatus).not.toHaveBeenCalled()
+    })
+
+    it('submits once with explicit no-retry options', async () => {
+        const s = setup()
+        await s.execute()
+        expect(s.postWithRetry.mock.calls[0]?.[0]).toBe(
+            '/v2/interactive-submission/executeAndWait'
+        )
+        expect(s.postWithRetry.mock.calls[0]?.[2]).toEqual({
+            retries: 1,
+            delayMs: 0,
+            cantonErrorKeys: [],
+        })
+    })
+
+    it.each([
+        'SUBMISSION_ALREADY_IN_FLIGHT',
+        'SEQUENCER_REQUEST_FAILED',
+        'LOCAL_VERDICT_TIMEOUT',
+    ])('reconciles a %s error without a second submission', async (key) => {
+        const s = setup()
+        s.postWithRetry
+            .mockRejectedValueOnce(new Error(`${key}(1,abc): rejected`))
+            .mockResolvedValueOnce([completion()])
+        await expect(s.execute()).resolves.toEqual({
+            updateId: 'real-update',
+            completionOffset: 22,
+        })
+        expect(
+            s.postWithRetry.mock.calls.filter(
+                ([path]) => path === '/v2/interactive-submission/executeAndWait'
+            )
+        ).toHaveLength(1)
+        expect(s.signTransaction).toHaveBeenCalledTimes(1)
+    })
+
+    it('reports a conflict when the rejection CAS is lost', async () => {
+        const s = setup()
+        s.postWithRetry.mockRejectedValueOnce('503').mockResolvedValueOnce([
+            completion({
+                status: { code: 7, message: 'permission denied' },
+                updateId: undefined,
+            }),
+        ])
+        s.store.setTransactionStatus.mockResolvedValueOnce(false)
+        await expect(s.execute()).rejects.toThrow(
+            'Execution status conflict for transaction tx-1'
+        )
+    })
+
+    it('surfaces a store failure while persisting a rejection', async () => {
+        const s = setup()
+        s.postWithRetry.mockRejectedValueOnce('503').mockResolvedValueOnce([
+            completion({
+                status: { code: 7, message: 'permission denied' },
+                updateId: undefined,
+            }),
+        ])
+        s.store.setTransactionStatus.mockRejectedValueOnce(
+            new Error('store unavailable')
+        )
+        await expect(s.execute()).rejects.toThrow('store unavailable')
+        expect(s.store.setTransactionStatus).toHaveBeenCalledTimes(1)
+    })
+
+    it('cancels a pending completion request at the genuine deadline', async () => {
+        const s = setup()
+        const deadline = new AbortController()
+        const timeout = vi
+            .spyOn(AbortSignal, 'timeout')
+            .mockReturnValue(deadline.signal)
+        try {
+            s.postWithRetry
+                .mockRejectedValueOnce('503')
+                .mockImplementationOnce(async (...args) => {
+                    const signal = args[4].signal as AbortSignal
+                    return new Promise((_resolve, reject) => {
+                        signal.addEventListener(
+                            'abort',
+                            () => reject(signal.reason),
+                            { once: true }
+                        )
+                        deadline.abort(new Error('deadline'))
+                    })
+                })
+            await expect(s.execute()).rejects.toThrow(
+                'Execution outcome unknown for command cmd-1'
+            )
+            expect(timeout).toHaveBeenCalledWith(60_000)
+            expect(s.postWithRetry.mock.calls[1]?.[4].signal.aborted).toBe(true)
+            expect(s.postWithRetry).toHaveBeenCalledTimes(2)
+            expect(s.store.setTransactionStatus).not.toHaveBeenCalled()
+        } finally {
+            timeout.mockRestore()
+        }
+    })
+
+    it('does not submit when ledger-end capture fails', async () => {
+        const s = setup()
+        s.getWithRetry.mockRejectedValueOnce(new Error('ledger unavailable'))
+        await expect(s.execute()).rejects.toThrow('ledger unavailable')
+        expect(s.postWithRetry).not.toHaveBeenCalled()
+    })
+
+    it.each([undefined, -1, NaN])(
+        'does not submit with invalid ledger offset %s',
+        async (offset) => {
+            const s = setup()
+            s.getWithRetry.mockResolvedValueOnce({ offset })
+            await expect(s.execute()).rejects.toThrow(
+                'Cannot capture ledger end'
+            )
+            expect(s.postWithRetry).not.toHaveBeenCalled()
+        }
+    )
+
+    it('treats a lost executed CAS as idempotent when already executed', async () => {
+        const s = setup()
+        s.postWithRetry
+            .mockRejectedValueOnce('503')
+            .mockResolvedValueOnce([completion()])
+        s.store.setTransactionStatus.mockResolvedValueOnce(false)
+        s.store.getTransaction.mockResolvedValueOnce({
+            ...signedTransaction,
+            status: 'executed',
+        })
+        await expect(s.execute()).resolves.toEqual({
+            updateId: 'real-update',
+            completionOffset: 22,
+        })
+    })
+
+    it('reports a specific conflict for a lost CAS in another state', async () => {
+        const s = setup()
+        s.postWithRetry
+            .mockRejectedValueOnce('503')
+            .mockResolvedValueOnce([completion()])
+        s.store.setTransactionStatus.mockResolvedValueOnce(false)
+        s.store.getTransaction.mockResolvedValueOnce({
+            ...signedTransaction,
+            status: 'failed',
+        })
+        await expect(s.execute()).rejects.toThrow(
+            'Execution status conflict for transaction tx-1'
+        )
+    })
+})
+
 describe('TransactionService.execute sequential re-execution', () => {
     beforeEach(() => {
         vi.clearAllMocks()
@@ -312,6 +642,7 @@ describe('TransactionService.execute sequential re-execution', () => {
                     if (patch && 'payload' in patch) {
                         stored.payload = patch.payload
                     }
+                    return true
                 }
             ),
             setTransactionSigned: vi.fn().mockResolvedValue(undefined),
@@ -341,7 +672,8 @@ describe('TransactionService.execute sequential re-execution', () => {
         expect(store.setTransactionStatus).toHaveBeenCalledWith(
             signedTransaction.id,
             'executed',
-            { payload: { updateId: 'update-1' } }
+            { payload: { updateId: 'update-1' } },
+            { expectedStatus: 'signed' }
         )
         // The store itself now reports the executed status.
         expect(stored.status).toBe('executed')
